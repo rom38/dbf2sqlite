@@ -1,0 +1,378 @@
+//! FoxPro/XBase DBF to SQLite converter.
+//!
+//! The crate exposes the parsing ([`dbf`], [`memo`]) and writing
+//! ([`SqliteWriter`]) building blocks plus a ready-made CLI entry point
+//! ([`Args`] + [`run`]) used by the `dbf2sqlite` binary.
+
+pub mod dbf;
+pub mod memo;
+pub mod sqlite_writer;
+
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use clap::{Parser, ValueEnum};
+use encoding_rs::{Encoding, IBM866, ISO_8859_5, KOI8_R, UTF_8, WINDOWS_1251, WINDOWS_1252};
+use indicatif::{ProgressBar, ProgressStyle};
+use rusqlite::Connection;
+
+pub use dbf::{DbfField, DbfHeader, DbfReader, DbfRecordIter, DbfType, DbfVersion};
+pub use memo::MemoReader;
+pub use sqlite_writer::SqliteWriter;
+
+/// Command-line arguments for the `dbf2sqlite` binary.
+#[derive(Parser, Debug)]
+#[command(
+    name = "dbf2sqlite",
+    version,
+    about = "Convert FoxPro/XBase DBF files to SQLite database"
+)]
+pub struct Args {
+    /// Input DBF file(s) path
+    #[arg(value_name = "DBF_FILE")]
+    pub dbf_files: Vec<String>,
+
+    /// Output SQLite database path
+    #[arg(short, long, value_name = "SQLITE_FILE")]
+    pub output: Option<String>,
+
+    /// Table name (default: derived from DBF filename). For multiple files, use --table multiple times or auto-derive from filenames.
+    #[arg(short, long, value_name = "TABLE_NAME")]
+    pub table: Vec<String>,
+
+    /// Memo file path (FPT/CDX). For multiple files, specify in same order as DBF files.
+    #[arg(short, long, value_name = "MEMO_FILE")]
+    pub memo: Vec<String>,
+
+    /// Character encoding of the DBF file(s)
+    #[arg(short, long, value_enum, default_value = "cp1251")]
+    pub encoding: CliEncoding,
+
+    /// Batch size for inserts
+    #[arg(long, default_value = "1000")]
+    pub batch_size: usize,
+
+    /// Show progress bar
+    #[arg(short, long)]
+    pub progress: bool,
+
+    /// Drop tables if exists before creating
+    #[arg(long)]
+    pub drop_table: bool,
+
+    /// Create indexes for specified columns (applies to all tables)
+    #[arg(long, value_name = "COLUMNS", num_args = 1..)]
+    pub index: Vec<String>,
+
+    /// Execute SQL file(s) against the output database after import
+    #[arg(long, value_name = "SQL_FILE")]
+    pub post_sql: Vec<String>,
+
+    /// List fields and exit
+    #[arg(long)]
+    pub list_fields: bool,
+
+    /// Limit number of records to import per file (0 = all)
+    #[arg(long, default_value = "0")]
+    pub limit: usize,
+}
+
+/// Character encoding selector accepted on the command line.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliEncoding {
+    /// Windows-1252 (Latin-1)
+    Cp1252,
+    /// UTF-8
+    Utf8,
+    /// IBM/DOS code page 866 (Cyrillic)
+    Cp866,
+    /// Windows-1251 (Cyrillic)
+    Cp1251,
+    /// ISO-8859-1 (WHATWG maps this to windows-1252)
+    Iso8859_1,
+    /// ISO-8859-5 (Cyrillic)
+    Iso8859_5,
+    /// KOI8-R (Cyrillic)
+    Koi8r,
+}
+
+impl CliEncoding {
+    fn to_encoding(self) -> &'static Encoding {
+        match self {
+            CliEncoding::Cp1252 => WINDOWS_1252,
+            CliEncoding::Utf8 => UTF_8,
+            CliEncoding::Cp866 => IBM866,
+            CliEncoding::Cp1251 => WINDOWS_1251,
+            CliEncoding::Iso8859_1 => WINDOWS_1252,
+            CliEncoding::Iso8859_5 => ISO_8859_5,
+            CliEncoding::Koi8r => KOI8_R,
+        }
+    }
+}
+
+/// Returns `base` or `base_N` (N starting at 2) so that the result is not
+/// present in `used`, and records the result in `used`.
+pub fn unique_table_name(base: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let mut name = base.to_string();
+    let mut suffix = 2;
+    while used.contains(&name) {
+        name = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    used.insert(name.clone());
+    name
+}
+
+/// Runs the conversion for parsed [`Args`].
+///
+/// # Errors
+///
+/// Returns an error when arguments are inconsistent, an input file cannot be
+/// read or parsed, a memo block cannot be resolved, or SQLite reports an
+/// error.
+pub fn run(args: Args) -> Result<()> {
+    let Args {
+        dbf_files,
+        output,
+        table,
+        memo,
+        encoding,
+        batch_size,
+        progress,
+        drop_table,
+        index,
+        post_sql,
+        list_fields,
+        limit,
+    } = args;
+
+    ensure!(
+        !dbf_files.is_empty(),
+        "at least one DBF file must be specified"
+    );
+    ensure!(
+        table.is_empty() || table.len() == dbf_files.len(),
+        "number of --table arguments ({}) must match number of DBF files ({})",
+        table.len(),
+        dbf_files.len()
+    );
+    ensure!(
+        memo.is_empty() || memo.len() == dbf_files.len(),
+        "number of --memo arguments ({}) must match number of DBF files ({})",
+        memo.len(),
+        dbf_files.len()
+    );
+
+    let encoding = encoding.to_encoding();
+
+    let output_path = output.unwrap_or_else(|| {
+        let stem = Path::new(&dbf_files[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        format!("{stem}.sqlite")
+    });
+
+    let mut used_table_names = std::collections::HashSet::new();
+    let mut total_imported = 0usize;
+
+    for (file_idx, dbf_file) in dbf_files.iter().enumerate() {
+        let base_table_name = table.get(file_idx).cloned().unwrap_or_else(|| {
+            Path::new(dbf_file)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("data")
+                .to_lowercase()
+                .replace('-', "_")
+        });
+        let table_name = unique_table_name(&base_table_name, &mut used_table_names);
+
+        let reader =
+            DbfReader::open(dbf_file).with_context(|| format!("failed to open {dbf_file}"))?;
+
+        if list_fields {
+            print_fields(dbf_file, &reader);
+            continue;
+        }
+
+        let memo_reader = match memo.get(file_idx).filter(|m| !m.is_empty()) {
+            Some(path) => Some(
+                MemoReader::open(path, reader.header.version, Some(encoding))
+                    .with_context(|| format!("failed to open memo file {path}"))?,
+            ),
+            None => auto_detect_memo(dbf_file, reader.header.version, encoding),
+        };
+
+        let mut writer = SqliteWriter::new(&output_path, &table_name, &reader.fields, batch_size)
+            .with_context(|| format!("failed to create table {table_name}"))?;
+        if drop_table {
+            writer.reset_table()?;
+        }
+
+        let total = if limit == 0 {
+            reader.header.record_count as usize
+        } else {
+            limit.min(reader.header.record_count as usize)
+        };
+
+        let pb = progress.then(|| {
+            let pb = ProgressBar::new(total as u64);
+            pb.set_style(
+                ProgressStyle::default_bar()
+                    .template(
+                        "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
+                    )
+                    .expect("progress template is valid")
+                    .progress_chars("#>-"),
+            );
+            pb
+        });
+
+        let mut imported = 0usize;
+        let mut memo_values: Vec<Option<String>> = Vec::new();
+
+        for record_result in reader.records(dbf_file, Some(encoding))? {
+            if imported >= total {
+                break;
+            }
+
+            let record =
+                record_result.with_context(|| format!("failed to read a record of {dbf_file}"))?;
+
+            memo_values.clear();
+            if let Some(memo) = &memo_reader {
+                for &memo_idx in writer.memo_fields() {
+                    let block = record
+                        .get(memo_idx)
+                        .and_then(|v| v.as_deref())
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let text = if block > 0 {
+                        memo.read_memo_packed(block)?
+                    } else {
+                        None
+                    };
+                    memo_values.push(text);
+                }
+            } else {
+                memo_values.resize(writer.memo_fields().len(), None);
+            }
+
+            writer.insert_record(&record, &memo_values)?;
+            imported += 1;
+
+            if let Some(pb) = &pb {
+                pb.inc(1);
+            }
+        }
+
+        if let Some(pb) = pb {
+            pb.finish_with_message(format!("{table_name}: imported {imported} records"));
+        }
+
+        writer.finish()?;
+
+        if !index.is_empty() {
+            writer.create_index(&index)?;
+        }
+
+        println!("Imported {imported} records into {output_path} (table: {table_name})");
+        total_imported += imported;
+    }
+
+    if !list_fields {
+        if !post_sql.is_empty() {
+            apply_post_sql(&output_path, &post_sql)?;
+        }
+        println!(
+            "Total imported: {total_imported} records across {} table(s)",
+            dbf_files.len()
+        );
+    }
+    Ok(())
+}
+
+/// Executes each SQL script against the output database in order.
+fn apply_post_sql(db_path: &str, sql_files: &[String]) -> Result<()> {
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("failed to open {db_path} for --post-sql"))?;
+    for path in sql_files {
+        let sql = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read SQL file {path}"))?;
+        conn.execute_batch(&sql)
+            .with_context(|| format!("failed to execute SQL file {path}"))?;
+    }
+    Ok(())
+}
+
+fn print_fields(dbf_file: &str, reader: &DbfReader) {
+    println!("DBF File: {dbf_file}");
+    println!("Version: {:?}", reader.header.version);
+    println!("Date: {:?}", reader.header.date());
+    println!("Record count: {}", reader.header.record_count);
+    println!("Record length: {}", reader.header.record_length);
+    println!("Fields:");
+    for (i, field) in reader.fields.iter().enumerate() {
+        println!(
+            "  {i}: {} ({:?}, len={}, dec={})",
+            field.name, field.field_type, field.length, field.decimal_count
+        );
+    }
+    println!();
+}
+
+/// Looks for `<stem>.fpt` / `<stem>.FPT` next to the DBF file.
+fn auto_detect_memo(
+    dbf_file: &str,
+    version: DbfVersion,
+    encoding: &'static Encoding,
+) -> Option<MemoReader> {
+    let dbf_path = Path::new(dbf_file);
+    let stem = dbf_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let parent = dbf_path.parent().unwrap_or_else(|| Path::new("."));
+
+    for ext in ["fpt", "FPT"] {
+        let memo_path = parent.join(format!("{stem}.{ext}"));
+        if !memo_path.exists() {
+            continue;
+        }
+        eprintln!(
+            "Auto-detected memo file for {dbf_file}: {}",
+            memo_path.display()
+        );
+        let Some(path) = memo_path.to_str() else {
+            eprintln!(
+                "warning: memo file path is not valid UTF-8: {}",
+                memo_path.display()
+            );
+            return None;
+        };
+        return match MemoReader::open(path, version, Some(encoding)) {
+            Ok(memo) => Some(memo),
+            Err(e) => {
+                eprintln!(
+                    "warning: failed to open memo file {}: {e}",
+                    memo_path.display()
+                );
+                None
+            }
+        };
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_table_name;
+    use std::collections::HashSet;
+
+    #[test]
+    fn deduplicates_table_names() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_table_name("card", &mut used), "card");
+        assert_eq!(unique_table_name("card", &mut used), "card_2");
+        assert_eq!(unique_table_name("card", &mut used), "card_3");
+        assert_eq!(unique_table_name("orders", &mut used), "orders");
+        assert_eq!(unique_table_name("card_2", &mut used), "card_2_2");
+    }
+}

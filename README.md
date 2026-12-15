@@ -1,0 +1,161 @@
+# dbf2sqlite
+
+High-performance FoxPro/XBase DBF to SQLite converter written in Rust.
+
+Repository: <https://github.com/rom38/dbf2sqlite>
+
+Based on algorithms from [pgdbf](https://github.com/kstrauser/pgdbf) by Kirk Strauser.
+
+## Features
+
+- **Direct SQLite output** - no intermediate SQL dump
+- **Multiple DBF files** into single SQLite database
+- **FoxPro/Visual FoxPro DBF formats** (signatures 0x30, 0x31, 0x32, 0x33, 0x43, 0x63, 0x8b, 0xcb, 0xfb)
+- **Memo file support** (.fpt/.FPT auto-detection)
+- **Skips deleted records** automatically
+- **WAL mode** for fast bulk inserts
+- **Character encoding conversion** (CP1251 default, supports UTF-8, CP1252, CP866, ISO-8859-1, ISO-8859-5, KOI8-R)
+- **Progress bar** support
+- **Configurable batch size** for memory efficiency
+- **Post-import SQL scripts** (`--post-sql file.sql`, repeatable)
+- **Cross-platform**: Linux, Windows, macOS
+
+## Installation
+
+### From Source (Linux/macOS)
+```bash
+git clone https://github.com/rom38/dbf2sqlite
+cd dbf2sqlite
+cargo build --release
+# Binary at ./target/release/dbf2sqlite
+```
+
+### Cross-compile for Windows (from Linux)
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install mingw-w64  # or equivalent
+cargo build --release --target x86_64-pc-windows-gnu
+# Binary at ./target/x86_64-pc-windows-gnu/release/dbf2sqlite.exe
+```
+
+## Usage
+
+### Single file
+```bash
+dbf2sqlite input.dbf -o output.sqlite
+dbf2sqlite input.dbf -o output.sqlite --progress
+dbf2sqlite input.dbf -t mytable -o output.sqlite
+```
+
+### Multiple files into one database
+```bash
+# Auto table names from filenames
+dbf2sqlite customers.dbf orders.dbf products.dbf -o database.sqlite --progress
+
+# Custom table names
+dbf2sqlite file1.dbf file2.dbf -o database.sqlite -t customers -t orders --progress
+```
+
+### Other options
+```bash
+# List fields without importing
+dbf2sqlite input.dbf --list-fields
+
+# Specify encoding (for non-CP1251 files)
+dbf2sqlite input.dbf -o output.sqlite --encoding utf8
+
+# Limit records for testing
+dbf2sqlite input.dbf -o output.sqlite --limit 100
+
+# Drop existing tables and recreate
+dbf2sqlite input.dbf -o output.sqlite --drop-table
+
+# Create indexes
+dbf2sqlite input.dbf -o output.sqlite --index id --index name
+
+# Run an SQL script against the output database after import
+dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
+```
+
+## CLI Options
+
+```
+Usage: dbf2sqlite [OPTIONS] [DBF_FILE]...
+
+Arguments:
+  [DBF_FILE]...    Input DBF file path(s); at least one is required
+
+Options:
+  -o, --output <SQLITE_FILE>      Output SQLite file path
+  -t, --table <TABLE_NAME>        Table name(s) (default: derived from filename)
+  -m, --memo <MEMO_FILE>          Memo file path(s) (auto-detects .fpt/.FPT)
+  -e, --encoding <ENCODING>       Character encoding [default: cp1251]
+                                  [possible values: cp1252, utf8, cp866, cp1251, iso8859-1, iso8859-5, koi8r]
+      --batch-size <BATCH_SIZE>   Insert batch size [default: 1000]
+  -p, --progress                  Show progress bar
+      --drop-table                Drop tables if exist before creating
+      --index <COLUMNS>...        Create indexes on specified columns (all tables)
+      --post-sql <SQL_FILE>       Execute SQL file(s) against the output database after import
+      --list-fields               List fields and exit
+      --limit <LIMIT>             Limit records per file (0 = all) [default: 0]
+  -h, --help                      Print help
+  -V, --version                   Print version
+```
+
+## Type Mapping
+
+| DBF Type | Description | SQLite Type |
+|----------|-------------|-------------|
+| C | Character | TEXT |
+| V | VarChar | TEXT |
+| N | Numeric | REAL |
+| F | Float | REAL |
+| D | Date | TEXT (YYYY-MM-DD) |
+| T | DateTime | TEXT (YYYY-MM-DD HH:MM:SS) |
+| B | Double | REAL |
+| I | Integer | INTEGER |
+| L | Logical | INTEGER (0/1) |
+| M | Memo | TEXT |
+| Y | Currency | REAL |
+| G | General | BLOB |
+| P | Picture | BLOB |
+| @ | Blob | BLOB |
+
+## Library usage
+
+The crate is also usable as a library (`dbf`, `memo`, `sqlite_writer`, `run`):
+
+```rust
+use dbf2sqlite::{DbfReader, SqliteWriter};
+
+let reader = DbfReader::open("card.dbf")?;
+let mut writer = SqliteWriter::new("card.sqlite", "card", &reader.fields, 1000)?;
+for record in reader.records("card.dbf", Some(encoding_rs::WINDOWS_1251))? {
+    writer.insert_record(&record?, &[])?;
+}
+writer.finish()?;
+```
+
+## Performance
+
+- SQLite WAL mode for fast bulk inserts
+- Memory-mapped memo file reading
+- Batched inserts (configurable batch size)
+- Row binding without intermediate string clones
+- Progress tracking with indicatif
+- Measured: `card.dbf` (14716 rows × 105 fields, CP1251) converts in ~7 s on aarch64
+
+## Encoding
+
+Default is **CP1251** (Windows Cyrillic) since most FoxPro data in CIS regions uses this encoding.
+
+For other encodings:
+```bash
+dbf2sqlite input.dbf -o out.sqlite --encoding utf8
+dbf2sqlite input.dbf -o out.sqlite --encoding cp1252
+dbf2sqlite input.dbf -o out.sqlite --encoding cp866
+```
+
+## License
+
+GPL-3.0-or-later (same as pgdbf)

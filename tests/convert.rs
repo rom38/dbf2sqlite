@@ -1,0 +1,240 @@
+//! End-to-end integration tests: synthetic DBF/FPT files -> SQLite.
+
+mod common;
+
+use common::{cleanup, foxpro_dbf, foxpro_fpt, plain_dbf, temp_path};
+use dbf2sqlite::dbf::DbfType;
+use dbf2sqlite::{Args, CliEncoding, DbfReader, MemoReader, SqliteWriter, run};
+use rusqlite::Connection;
+
+fn row_count(conn: &Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn plain_dbf_to_sqlite() {
+    let dbf_path = temp_path("plain.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("plain.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    let reader = DbfReader::open(dbf_path.to_str().unwrap()).unwrap();
+    assert_eq!(reader.header.record_count, 3);
+    assert_eq!(reader.fields.len(), 4);
+
+    let mut writer =
+        SqliteWriter::new(db_path.to_str().unwrap(), "people", &reader.fields, 100).unwrap();
+    let mut imported = 0;
+    for rec in reader.records(dbf_path.to_str().unwrap(), None).unwrap() {
+        writer.insert_record(&rec.unwrap(), &[]).unwrap();
+        imported += 1;
+    }
+    writer.finish().unwrap();
+    assert_eq!(imported, 2); // deleted record is skipped
+
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(row_count(&conn, "people"), 2);
+
+    let (name, num, born, active): (String, f64, String, i64) = conn
+        .query_row(
+            "SELECT name, age, born, active FROM people WHERE rowid = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(name, "ALICE");
+    assert_eq!(num, 42.0);
+    assert_eq!(born, "1980-01-15");
+    assert_eq!(active, 1);
+
+    let (name2, born2, active2): (String, String, i64) = conn
+        .query_row(
+            "SELECT name, born, active FROM people WHERE rowid = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(name2, "BOB");
+    assert_eq!(born2, ""); // 00000000 decodes to None -> empty string
+    assert_eq!(active2, 0);
+
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn foxpro_memo_to_sqlite() {
+    let dbf_path = temp_path("memo.dbf");
+    let fpt_path = temp_path("memo.fpt");
+    std::fs::write(&dbf_path, foxpro_dbf()).unwrap();
+    std::fs::write(&fpt_path, foxpro_fpt()).unwrap();
+    let db_path = temp_path("memo.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    let reader = DbfReader::open(dbf_path.to_str().unwrap()).unwrap();
+    assert!(matches!(reader.fields[1].field_type, DbfType::Memo));
+
+    let memo = MemoReader::open(fpt_path.to_str().unwrap(), reader.header.version, None).unwrap();
+
+    let mut writer =
+        SqliteWriter::new(db_path.to_str().unwrap(), "notes", &reader.fields, 100).unwrap();
+    assert_eq!(writer.memo_fields(), [1]);
+
+    for rec in reader.records(dbf_path.to_str().unwrap(), None).unwrap() {
+        let rec = rec.unwrap();
+        let block: i32 = rec[1].as_deref().unwrap().parse().unwrap();
+        let text = memo.read_memo_packed(block).unwrap();
+        writer.insert_record(&rec, &[text]).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    let note1: String = conn
+        .query_row("SELECT note FROM notes WHERE rowid = 1", [], |r| r.get(0))
+        .unwrap();
+    let note2: String = conn
+        .query_row("SELECT note FROM notes WHERE rowid = 2", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(note1, "John's note");
+    assert_eq!(note2, "Jane's note");
+
+    cleanup(&[dbf_path, fpt_path, db_path]);
+}
+
+#[test]
+fn two_tables_in_one_database() {
+    let dbf_path = temp_path("multi_src.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("multi.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    let reader = DbfReader::open(dbf_path.to_str().unwrap()).unwrap();
+    for table in ["t1", "t2"] {
+        let mut writer =
+            SqliteWriter::new(db_path.to_str().unwrap(), table, &reader.fields, 100).unwrap();
+        for rec in reader.records(dbf_path.to_str().unwrap(), None).unwrap() {
+            writer.insert_record(&rec.unwrap(), &[]).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(row_count(&conn, "t1"), 2);
+    assert_eq!(row_count(&conn, "t2"), 2);
+
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_with_drop_table_keeps_single_copy() {
+    let dbf_path = temp_path("run.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("run.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    let args = || Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["people".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: true,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        list_fields: false,
+        limit: 0,
+    };
+
+    run(args()).unwrap();
+    run(args()).unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(row_count(&conn, "people"), 2); // not 4: table was reset
+
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_executes_post_sql_files() {
+    let dbf_path = temp_path("post.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("post.sqlite");
+    let sql_path = temp_path("post.sql");
+    std::fs::write(
+        &sql_path,
+        "CREATE TABLE summary AS SELECT COUNT(*) AS total FROM people;\n\
+         UPDATE people SET name = lower(name);",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&db_path);
+
+    run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["people".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: vec![sql_path.to_string_lossy().into_owned()],
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    let total: i64 = conn
+        .query_row("SELECT total FROM summary", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(total, 2);
+    let name: String = conn
+        .query_row("SELECT name FROM people WHERE rowid = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(name, "alice");
+
+    cleanup(&[dbf_path, db_path, sql_path]);
+}
+
+/// Heavy real-data test; run with `cargo test -- --ignored`.
+#[test]
+#[ignore = "converts ../card.dbf (14716 records, ~10s in debug)"]
+fn card_dbf_real_data() {
+    let card = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("card.dbf");
+    assert!(card.exists(), "card.dbf not found at {}", card.display());
+
+    let db_path = temp_path("card.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    let enc = encoding_rs::WINDOWS_1251;
+    let reader = DbfReader::open(card.to_str().unwrap()).unwrap();
+    assert_eq!(reader.header.record_count, 16186);
+
+    let mut writer =
+        SqliteWriter::new(db_path.to_str().unwrap(), "card", &reader.fields, 1000).unwrap();
+    let mut imported = 0;
+    for rec in reader.records(card.to_str().unwrap(), Some(enc)).unwrap() {
+        writer.insert_record(&rec.unwrap(), &[]).unwrap();
+        imported += 1;
+    }
+    writer.finish().unwrap();
+    assert_eq!(imported, 14716); // deleted records skipped
+
+    let conn = Connection::open(&db_path).unwrap();
+    let family: String = conn
+        .query_row("SELECT family FROM card WHERE rowid = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(family, "Анисимова"); // CP1251 decoded to UTF-8
+    let born: String = conn
+        .query_row("SELECT dbirth FROM card WHERE rowid = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(born, "2014-03-13");
+
+    cleanup(&[db_path]);
+}
