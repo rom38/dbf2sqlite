@@ -204,83 +204,78 @@ This module provides complete DBF (dBase/FoxPro/Visual FoxPro) file parsing func
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                        FILE PARSING FLOW                                     │
+│              FILE PARSING FLOW (shared metadata parser)                      │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                              │
-│  [Open DBF File]                                                            │
+│   called by DbfReader::open(path) and DbfRecordIter::new(reader, encoding)  │
+│                                                                             │
+│  [Read 32-byte header]                                                      │
 │        │                                                                    │
 │        ▼                                                                    │
-│  [Read 32-byte Header]                                                      │
+│  dbc_skip = 263 if version in 0x30/0x31/0x32 else 0                        │
 │        │                                                                    │
 │        ▼                                                                    │
-│  ┌─────────────────────────┐                                               │
-│  │ Check Version           │                                               │
-│  └───────────┬─────────────┘                                               │
-│        │                                                                  │
-│     ┌───┴───┐                                                             │
-│     │       │                                                             │
-│  FoxPro?  Other?                                                           │
-│  (0x30/     (0x03,                                                         │
-│   0x31/     0x83,                                                          │
-│   0x32)     0x04,                                                          │
-│             0x84,                                                          │
-│             0x05,                                                          │
-│             0x85,                                                          │
-│             0x33,                                                          │
-│             0x43,                                                          │
-│             0x63,                                                          │
-│             0x8b,                                                          │
-│             0xcb,                                                          │
-│             0xfb)                                                          │
-│     │       │                                                             │
-│     ▼       ▼                                                             │
-│  [DBC Skip  [DBC Skip = 0]                                                │
-│   = 263]                                                                  │
-│     │       │                                                             │
-│     └───────┼─────────────────────┐                                       │
-│             ▼                     │                                       │
-│  [Calculate Field Count]          │                                       │
-│         (header_len - 32 -        │                                       │
-│         skip_bytes - 1) / 32      │                                       │
-│             │                     │                                       │
-│             ▼                     │                                       │
-│  [Read Field Descriptors]         │                                       │
-│  (32 bytes each)                  │                                       │
-│             │                     │                                       │
-│             ▼                     │                                       │
-│  [Read Terminator Byte]           │                                       │
-│             │                     │                                       │
-│             ▼                     │                                       │
-│  ┌─────────────────────────┐     │                                       │
-│  │ Terminator == 0x0D?     │     │                                       │
-│  └───────────┬─────────────┘     │                                       │
-│        │                        │                                       │
-│     ┌───┴───┐                   │                                       │
-│     │       │                   │                                       │
-│    No      Yes                  │                                       │
-│     │       │                   │                                       │
-│     ▼       ▼                   │                                       │
-│ [Error]  [Skip DBC?]            │                                       │
-│          ┌───┴───┐              │                                       │
-│          │       │              │                                       │
-│         Yes      No             │                                       │
-│          │       │              │                                       │
-│          ▼       ▼              │                                       │
-│   [Seek +263]  [Verify Pos]     │                                       │
-│          │       │              │                                       │
-│          └───────┼──────────────┘                                       │
-│                  ▼                                                     │
-│           Pos == header_len?                                          │
-│              ┌────┴────┐                                               │
-│              │         │                                               │
-│             No        Yes                                              │
-│              │         │                                               │
-│              ▼         ▼                                               │
-│         [Error]  [Create DbfRecordIter]                                │
-│                          │                                             │
-│                          ▼                                             │
-│                   [Ready to Iterate]                                   │
-│                                                                              │
+│  fixed_size = 32 + dbc_skip + 1                                             │
+│        │                                                                    │
+│        ▼                                                                    │
+│  ┌────────────────────────────────┐                                         │
+│  │ header_length >= fixed_size ?  │──No──▶ [Error: header length too small] │
+│  └───────────────┬────────────────┘                                         │
+│                 Yes                                                         │
+│                  ▼                                                          │
+│  header_data_size = header_length - fixed_size                              │
+│                  ▼                                                          │
+│  ┌────────────────────────────────┐                                         │
+│  │ header_data_size % 32 == 0 ?   │──No──▶ [Error: not a multiple of 32]    │
+│  └───────────────┬────────────────┘                                         │
+│                 Yes                                                         │
+│                  ▼                                                          │
+│  field_count = header_data_size / 32                                        │
+│  read 32-byte field descriptors                                             │
+│                  ▼                                                          │
+│  read terminator byte                                                       │
+│                  ▼                                                          │
+│  ┌────────────────────────────────┐                                         │
+│  │ terminator == 0x0D ?           │──No──▶ [Error: invalid terminator]      │
+│  └───────────────┬────────────────┘                                         │
+│                 Yes                                                         │
+│                  ▼                                                          │
+│  ┌──────────────────────────────────────────────────┐                       │
+│  │ 1 + sum(field.length) <= record_length ?         │──No──▶ [Error: field │
+│  └───────────────────────┬──────────────────────────┘         lengths       │
+│                         Yes                                   exceed        │
+│                          ▼                                    record len]   │
+│  return ParsedHeader { header, fields, dbc_skip }                           │
+│                                                                             │
+│  DbfReader::open: done (header + fields)                                    │
+│  DbfRecordIter::new: continue to iterator setup                             │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                  ITERATOR SETUP (DbfRecordIter::new)                         │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│        ┌──────────────────────┐                                             │
+│        │    dbc_skip > 0 ?    │                                             │
+│        └───┬──────────────┬───┘                                             │
+│          Yes             No                                                 │
+│           ▼               ▼                                                 │
+│    [Seek Current     [stream_position]                                      │
+│     + dbc_skip]            │                                                │
+│           │               │                                                 │
+│           └───────┬───────┘                                                 │
+│                   ▼                                                         │
+│        ┌──────────────────────────┐                                         │
+│        │ pos == header_length ?   │                                         │
+│        └─────┬───────────────┬────┘                                         │
+│            No              Yes                                              │
+│             ▼               ▼                                               │
+│   [Error: unexpected   [Create DbfRecordIter]                               │
+│    position after       encoding = given or WINDOWS_1252                    │
+│    header]                  │                                               │
+│                             ▼                                               │
+│                    [Ready to iterate records]                               │
+│                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -489,25 +484,21 @@ This module provides complete DBF (dBase/FoxPro/Visual FoxPro) file parsing func
 │                          ERROR HANDLING                                      │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                              │
-│  Error Conditions                                                           │
-│       │                                                                      │
-│       ▼                                                                      │
-│  ┌──────────────────────────────────────────────────────────────────────┐  │
-│  │ Invalid signature byte                                              │  │
-│  │ Invalid terminator byte (expected 0x0D)                             │  │
-│  │ Field descriptor count mismatch                                     │  │
-│  │ Unexpected file position after header                               │  │
-│  │ Unexpected EOF during record read                                   │  │
-│  │ IO errors (permission, disk full, etc.)                             │  │
-│  │ Parse/decode errors (invalid date, number format, etc.)             │  │
-│  └──────────────────────────────────────────────────────────────────────┘  │
-│       │                                                                      │
-│       ▼                                                                      │
-│  ┌──────────────────────────────────────────────────────────────────────┐  │
-│  │ bail!("descriptive message")  ──▶ Returns Err(anyhow::Error)        │  │
-│  │ Return None  ──▶ End of iteration (EOF)                             │  │
-│  │ Return Some(Err(e))  ──▶ Propagate IO/parse error                   │  │
-│  └──────────────────────────────────────────────────────────────────────┘  │
+│  ┌─────────────────────────────────────────────────────────────────────┐   │
+│  │ Error Conditions                                                    │   │
+│  ├──────────────────────────────────┬──────────────────────────────────┤   │
+│  │ Error Type                       │ Handling                         │   │
+│  ├──────────────────────────────────┼──────────────────────────────────┤   │
+│  │ header_length < 32 + skip + 1    │ bail!/context: header length ... │   │
+│  │ Descriptor area not multiple 32  │ bail!: field descriptor area ... │   │
+│  │ Terminator != 0x0D               │ bail!: invalid field terminator  │   │
+│  │ 1 + sum field len > record_length│ bail!: field lengths sum to ...  │   │
+│  │ Position != header_length        │ bail!: unexpected position ...   │   │
+│  │ Unknown signature byte           │ NOT an error -> Unknown(u8)      │   │
+│  │ Unexpected EOF                   │ Return None (iterator end)       │   │
+│  │ IO errors                        │ Return Err(e)                    │   │
+│  │ Parse/Decode errors              │ Return Err(e)                    │   │
+│  └──────────────────────────────────┴──────────────────────────────────┘   │
 │                                                                              │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -517,7 +508,7 @@ This module provides complete DBF (dBase/FoxPro/Visual FoxPro) file parsing func
 ## Usage Example
 
 ```rust
-use dbf2sqlite::{DbfReader, DbfRecordIter};
+use dbf2sqlite::DbfReader;
 use encoding_rs::WINDOWS_1251;
 
 // Open and read metadata
@@ -577,4 +568,4 @@ Common alternatives:
 - `KOI8_R` - Cyrillic
 - `UTF_8` - Unicode
 
-Pass via `encoding` parameter to `open()` or `records()`.
+Pass via `encoding` parameter to `records()` or `MemoReader::open()` (default: `WINDOWS_1252`). `DbfReader::open(path)` reads metadata only and takes no encoding.

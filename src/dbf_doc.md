@@ -350,108 +350,118 @@ classDiagram
 
 ## File Parsing Flow
 
+Entry points:
+- `DbfReader::open(path)` — metadata only (header + fields); stops after `read_header_and_fields`.
+- `DbfRecordIter::new(reader, encoding)` — calls the same `read_header_and_fields`, then skips the DBC block and verifies the stream position.
+
 #### Mermaid
 ```mermaid
 flowchart TD
-    Start([Open DBF File]) --> ReadHeader[Read 32-byte Header]
-    ReadHeader --> CheckVersion{Check Version}
-    CheckVersion -->|FoxPro 0x30/0x31/0x32| SetDBCSkip[Set DBC Skip = 263]
-    CheckVersion -->|Other| SetDBCSkip[Set DBC Skip = 0]
-    SetDBCSkip --> CalcFields[Calculate Field Count]
+    Start([DbfRecordIter::new / DbfReader::open]) --> ReadHeader[Read 32-byte Header]
+    ReadHeader --> VersionCheck{Version 0x30 / 0x31 / 0x32?}
+    VersionCheck -->|Yes| DbcSkip263[dbc_skip = 263]
+    VersionCheck -->|No| DbcSkip0[dbc_skip = 0]
+    DbcSkip263 --> FixedSize[fixed_size = 32 + dbc_skip + 1]
+    DbcSkip0 --> FixedSize
+    FixedSize --> CheckSize{header_length >= fixed_size?}
+    CheckSize -->|No| ErrSmall[Error: header length too small]
+    CheckSize -->|Yes| FieldArea[header_data_size = header_length - fixed_size]
+    FieldArea --> CheckMultiple{header_data_size % 32 == 0?}
+    CheckMultiple -->|No| ErrMultiple[Error: descriptor area not a multiple of 32]
+    CheckMultiple -->|Yes| CalcFields[field_count = header_data_size / 32]
     CalcFields --> ReadFields[Read Field Descriptors 32 bytes each]
-    ReadFields --> ReadTerminator[Read Terminator Byte 0x0D]
-    ReadTerminator --> CheckTerminator{Terminator == 0x0D?}
-    CheckTerminator -->|No| Error[Error: Invalid Terminator]
-    CheckTerminator -->|Yes| SkipDBC{Skip DBC?}
-    SkipDBC -->|Yes| SeekDBC[Seek Current + 263]
-    SkipDBC -->|No| VerifyPos[Verify Position]
+    ReadFields --> ReadTerminator[Read Terminator Byte]
+    ReadTerminator --> CheckTerminator{terminator == 0x0D?}
+    CheckTerminator -->|No| ErrTerm[Error: invalid field terminator]
+    CheckTerminator -->|Yes| CheckRecLen{1 + sum field lengths <= record_length?}
+    CheckRecLen -->|No| ErrRecLen[Error: field lengths exceed record length]
+    CheckRecLen -->|Yes| ReturnParsed[Return ParsedHeader: header, fields, dbc_skip]
+    ReturnParsed -->|DbfReader::open| DoneMeta([Metadata ready: header + fields])
+    ReturnParsed -->|DbfRecordIter::new| SkipDBC{dbc_skip > 0?}
+    SkipDBC -->|Yes| SeekDBC[Seek Current + dbc_skip]
+    SkipDBC -->|No| VerifyPos[stream_position]
     SeekDBC --> VerifyPos
-    VerifyPos --> CheckPos{Pos == header_length?}
-    CheckPos -->|No| Error2[Error: Unexpected Position]
-    CheckPos -->|Yes| CreateIter[Create DbfRecordIter]
+    VerifyPos --> CheckPos{pos == header_length?}
+    CheckPos -->|No| ErrPos[Error: unexpected position after header]
+    CheckPos -->|Yes| CreateIter[Create DbfRecordIter: encoding or WINDOWS_1252]
     CreateIter --> Done([Ready to Iterate Records])
 ```
 
 #### ASCII Diagram
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                        FILE PARSING FLOW                                     │
+│              FILE PARSING FLOW (shared metadata parser)                      │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                              │
-│  [Open DBF File]                                                            │
+│   called by DbfReader::open(path) and DbfRecordIter::new(reader, encoding)  │
+│                                                                             │
+│  [Read 32-byte header]                                                      │
 │        │                                                                    │
 │        ▼                                                                    │
-│  [Read 32-byte Header]                                                      │
+│  dbc_skip = 263 if version in 0x30/0x31/0x32 else 0                        │
 │        │                                                                    │
 │        ▼                                                                    │
-│  ┌─────────────────────────┐                                               │
-│  │ Check Version           │                                               │
-│  └───────────┬─────────────┘                                               │
-│        │                                                                  │
-│     ┌───┴───┐                                                             │
-│     │       │                                                             │
-│  FoxPro?  Other?                                                           │
-│  (0x30/     (0x03,                                                         │
-│   0x31/     0x83,                                                          │
-│   0x32)     0x04,                                                          │
-│             0x84,                                                          │
-│             0x05,                                                          │
-│             0x85,                                                          │
-│             0x33,                                                          │
-│             0x43,                                                          │
-│             0x63,                                                          │
-│             0x8b,                                                          │
-│             0xcb,                                                          │
-│             0xfb)                                                          │
-│     │       │                                                             │
-│     ▼       ▼                                                             │
-│  [DBC Skip  [DBC Skip = 0]                                                │
-│   = 263]                                                                  │
-│     │       │                                                             │
-│     └───────┼─────────────────────┐                                       │
-│             ▼                     │                                       │
-│  [Calculate Field Count]          │                                       │
-│         (header_len - 32 -        │                                       │
-│         skip_bytes - 1) / 32      │                                       │
-│             │                     │                                       │
-│             ▼                     │                                       │
-│  [Read Field Descriptors]         │                                       │
-│  (32 bytes each)                  │                                       │
-│             │                     │                                       │
-│             ▼                     │                                       │
-│  [Read Terminator Byte]           │                                       │
-│             │                     │                                       │
-│             ▼                     │                                       │
-│  ┌─────────────────────────┐     │                                       │
-│  │ Terminator == 0x0D?     │     │                                       │
-│  └───────────┬─────────────┘     │                                       │
-│        │                        │                                       │
-│     ┌───┴───┐                   │                                       │
-│     │       │                   │                                       │
-│    No      Yes                  │                                       │
-│     │       │                   │                                       │
-│     ▼       ▼                   │                                       │
-│ [Error]  [Skip DBC?]            │                                       │
-│          ┌───┴───┐              │                                       │
-│          │       │              │                                       │
-│         Yes      No             │                                       │
-│          │       │              │                                       │
-│          ▼       ▼              │                                       │
-│   [Seek +263]  [Verify Pos]     │                                       │
-│          │       │              │                                       │
-│          └───────┼──────────────┘                                       │
-│                  ▼                                                     │
-│           Pos == header_len?                                          │
-│              ┌────┴────┐                                               │
-│              │         │                                               │
-│             No        Yes                                              │
-│              │         │                                               │
-│              ▼         ▼                                               │
-│         [Error]  [Create DbfRecordIter]                                │
-│                          │                                             │
-│                          ▼                                             │
-│                   [Ready to Iterate]                                   │
-│                                                                              │
+│  fixed_size = 32 + dbc_skip + 1                                             │
+│        │                                                                    │
+│        ▼                                                                    │
+│  ┌────────────────────────────────┐                                         │
+│  │ header_length >= fixed_size ?  │──No──▶ [Error: header length too small] │
+│  └───────────────┬────────────────┘                                         │
+│                 Yes                                                         │
+│                  ▼                                                          │
+│  header_data_size = header_length - fixed_size                              │
+│                  ▼                                                          │
+│  ┌────────────────────────────────┐                                         │
+│  │ header_data_size % 32 == 0 ?   │──No──▶ [Error: not a multiple of 32]    │
+│  └───────────────┬────────────────┘                                         │
+│                 Yes                                                         │
+│                  ▼                                                          │
+│  field_count = header_data_size / 32                                        │
+│  read 32-byte field descriptors                                             │
+│                  ▼                                                          │
+│  read terminator byte                                                       │
+│                  ▼                                                          │
+│  ┌────────────────────────────────┐                                         │
+│  │ terminator == 0x0D ?           │──No──▶ [Error: invalid terminator]      │
+│  └───────────────┬────────────────┘                                         │
+│                 Yes                                                         │
+│                  ▼                                                          │
+│  ┌──────────────────────────────────────────────────┐                       │
+│  │ 1 + sum(field.length) <= record_length ?         │──No──▶ [Error: field │
+│  └───────────────────────┬──────────────────────────┘         lengths       │
+│                         Yes                                   exceed        │
+│                          ▼                                    record len]   │
+│  return ParsedHeader { header, fields, dbc_skip }                           │
+│                                                                             │
+│  DbfReader::open: done (header + fields)                                    │
+│  DbfRecordIter::new: continue to iterator setup                             │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                  ITERATOR SETUP (DbfRecordIter::new)                         │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│        ┌──────────────────────┐                                             │
+│        │    dbc_skip > 0 ?    │                                             │
+│        └───┬──────────────┬───┘                                             │
+│          Yes             No                                                 │
+│           ▼               ▼                                                 │
+│    [Seek Current     [stream_position]                                      │
+│     + dbc_skip]            │                                                │
+│           │               │                                                 │
+│           └───────┬───────┘                                                 │
+│                   ▼                                                         │
+│        ┌──────────────────────────┐                                         │
+│        │ pos == header_length ?   │                                         │
+│        └─────┬───────────────┬────┘                                         │
+│            No              Yes                                              │
+│             ▼               ▼                                               │
+│   [Error: unexpected   [Create DbfRecordIter]                               │
+│    position after       encoding = given or WINDOWS_1252                    │
+│    header]                  │                                               │
+│                             ▼                                               │
+│                    [Ready to iterate records]                               │
+│                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -750,22 +760,26 @@ flowchart TD
 #### Mermaid
 ```mermaid
 flowchart TD
-    Error[Error Conditions] --> InvalidSig[Invalid signature]
-    Error --> InvalidTerm[Invalid terminator != 0x0D]
-    Error --> FieldCountMismatch[Field count mismatch]
-    Error --> UnexpectedPos[Position != header_length]
+    Error[Error Conditions] --> HeaderTooSmall[header_length < 32 + dbc_skip + 1]
+    Error --> FieldAreaMultiple[descriptor area % 32 != 0]
+    Error --> InvalidTerm[terminator != 0x0D]
+    Error --> FieldLengths[1 + sum field lengths > record_length]
+    Error --> UnexpectedPos[stream position != header_length]
     Error --> ReadEOF[Unexpected EOF]
-    Error --> IOErr[IO Errors]
-    Error --> ParseErr[Parse/Decode Errors]
+    Error --> IOErr[IO errors]
+    Error --> ParseErr[Parse/decode errors]
 
-    InvalidSig --> Bail[bail!]
+    HeaderTooSmall --> Bail[bail! / context]
+    FieldAreaMultiple --> Bail
     InvalidTerm --> Bail
-    FieldCountMismatch --> Bail
+    FieldLengths --> Bail
     UnexpectedPos --> Bail
-    ReadEOF --> ReturnNone
-    IOErr --> ReturnErr
+    ReadEOF --> ReturnNone[Iterator returns None]
+    IOErr --> ReturnErr[Return Err]
     ParseErr --> ReturnErr
 ```
+
+Note: an unknown signature byte is **not** an error — it maps to `DbfVersion::Unknown(u8)` and parsing continues with `dbc_skip = 0`.
 
 #### ASCII Diagram
 ```
@@ -775,17 +789,19 @@ flowchart TD
 │                                                                              │
 │  ┌─────────────────────────────────────────────────────────────────────┐   │
 │  │ Error Conditions                                                    │   │
-│  ├────────────────────────────┬──────────────────────────────────────┤   │
-│  │ Error Type                 │ Handling                              │   │
-│  ├────────────────────────────┼──────────────────────────────────────┤   │
-│  │ Invalid signature byte     │ bail!("Invalid signature...")        │   │
-│  │ Invalid terminator (!=0x0D)│ bail!("Invalid terminator...")       │   │
-│  │ Field count mismatch       │ bail!("Field array size...")         │   │
-│  │ Position != header_length  │ bail!("Unexpected position...")      │   │
-│  │ Unexpected EOF             │ Return None (iterator end)           │   │
-│  │ IO Errors                  │ Return Err(e.into())                 │   │
-│  │ Parse/Decode Errors        │ Return Err(e)                        │   │
-│  └────────────────────────────┴──────────────────────────────────────┘   │
+│  ├──────────────────────────────────┬──────────────────────────────────┤   │
+│  │ Error Type                       │ Handling                         │   │
+│  ├──────────────────────────────────┼──────────────────────────────────┤   │
+│  │ header_length < 32 + skip + 1    │ bail!/context: header length ... │   │
+│  │ Descriptor area not multiple 32  │ bail!: field descriptor area ... │   │
+│  │ Terminator != 0x0D               │ bail!: invalid field terminator  │   │
+│  │ 1 + sum field len > record_length│ bail!: field lengths sum to ...  │   │
+│  │ Position != header_length        │ bail!: unexpected position ...   │   │
+│  │ Unknown signature byte           │ NOT an error -> Unknown(u8)      │   │
+│  │ Unexpected EOF                   │ Return None (iterator end)       │   │
+│  │ IO errors                        │ Return Err(e)                    │   │
+│  │ Parse/Decode errors              │ Return Err(e)                    │   │
+│  └──────────────────────────────────┴──────────────────────────────────┘   │
 │                                                                              │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -811,18 +827,26 @@ flowchart TD
 - Skips 263 bytes after terminator
 - Verifies final position matches `header_length`
 
-### 4. Record Iteration (`DbfRecordIter`)
+### 4. Header Validation (`read_header_and_fields`)
+- Shared by `DbfReader::open(path)` and `DbfRecordIter::new(reader, encoding)`
+- `header_length` must be at least `32 + dbc_skip + 1` (checked subtraction, no underflow)
+- Descriptor area `(header_length - 32 - dbc_skip - 1)` must be a multiple of 32
+- Field descriptor terminator must be `0x0D`
+- `1 + sum(field.length)` must be `<= record_length` (prevents panics while slicing records)
+- Unknown signature bytes are accepted as `DbfVersion::Unknown(u8)`
+
+### 5. Record Iteration (`DbfRecordIter`)
 - Implements `Iterator` trait
 - Yields `Result<Vec<Option<String>>>`
 - Skips deleted records (flag `*`)
 - Sequential field reading from offset 1
 
-### 5. Field Decoding (`decode_field`)
+### 6. Field Decoding (`decode_field`)
 - Uses `encoding_rs` for character conversion (default WINDOWS_1252)
 - Handles empty/NULL values consistently
 - Type-specific parsing with proper endianness (LE for numeric types)
 
-### 6. Memo Handling
+### 7. Memo Handling
 - 4-byte field → packed LE i32 block number
 - Other lengths → ASCII numeric string
 - Actual memo content fetched separately via `MemoReader`
@@ -832,7 +856,7 @@ flowchart TD
 ## Usage Example
 
 ```rust
-use dbf2sqlite::{DbfReader, DbfRecordIter};
+use dbf2sqlite::DbfReader;
 use encoding_rs::WINDOWS_1251;
 
 // Open and read metadata
@@ -888,4 +912,4 @@ Common alternatives:
 - `KOI8_R` - Cyrillic
 - `UTF_8` - Unicode
 
-Pass via `encoding` parameter to `open()` or `records()`.
+Pass via `encoding` parameter to `records()` or `MemoReader::open()` (default: `WINDOWS_1252`). `DbfReader::open(path)` reads metadata only and takes no encoding.
