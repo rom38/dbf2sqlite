@@ -8,6 +8,7 @@ pub mod dbf;
 pub mod memo;
 pub mod sqlite_writer;
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -71,6 +72,10 @@ pub struct Args {
     /// Print reference SQL that changes the given column(s) to INTEGER and exit
     #[arg(long, value_name = "COLUMN", num_args = 1..)]
     pub change_type_col_sql: Vec<String>,
+
+    /// Print uniqueness stats for text columns and exit
+    #[arg(long)]
+    pub norm_check: bool,
 
     /// List fields and exit
     #[arg(long)]
@@ -147,6 +152,7 @@ pub fn run(args: Args) -> Result<()> {
         index,
         post_sql,
         change_type_col_sql,
+        norm_check,
         list_fields,
         limit,
     } = args;
@@ -207,6 +213,15 @@ pub fn run(args: Args) -> Result<()> {
                 &change_type_col_sql,
             )?;
             println!("{sql}");
+            continue;
+        }
+
+        if norm_check {
+            let stats = column_uniqueness(dbf_file, &reader, Some(encoding))?;
+            print!("{}", format_column_stats(&stats));
+            if file_idx + 1 < dbf_files.len() {
+                println!();
+            }
             continue;
         }
 
@@ -295,7 +310,7 @@ pub fn run(args: Args) -> Result<()> {
         total_imported += imported;
     }
 
-    if !list_fields && change_type_col_sql.is_empty() {
+    if !list_fields && change_type_col_sql.is_empty() && !norm_check {
         if !post_sql.is_empty() {
             apply_post_sql(&output_path, &post_sql)?;
         }
@@ -318,6 +333,120 @@ fn apply_post_sql(db_path: &str, sql_files: &[String]) -> Result<()> {
             .with_context(|| format!("failed to execute SQL file {path}"))?;
     }
     Ok(())
+}
+
+/// Uniqueness statistics for one text column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnStat {
+    pub name: String,
+    pub total: usize,
+    pub unique: usize,
+}
+
+impl ColumnStat {
+    /// Percentage of distinct values among non-empty values (0.0 when empty).
+    pub fn unique_percent(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.unique as f64 * 100.0 / self.total as f64
+        }
+    }
+}
+
+/// Counts non-empty and distinct values for text columns (`C` and `V`).
+pub fn column_uniqueness(
+    dbf_file: &str,
+    reader: &DbfReader,
+    encoding: Option<&'static Encoding>,
+) -> Result<Vec<ColumnStat>> {
+    let text_cols: Vec<(usize, String)> = reader
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.field_type, DbfType::Character | DbfType::VarChar))
+        .map(|(i, f)| (i, sqlite_writer::sanitize_column_name(&f.name, i)))
+        .collect();
+
+    let mut totals = vec![0usize; text_cols.len()];
+    let mut uniques: Vec<HashSet<String>> = vec![HashSet::new(); text_cols.len()];
+
+    for record in reader.records(dbf_file, encoding)? {
+        let record = record?;
+        for (slot, (col_idx, _)) in text_cols.iter().enumerate() {
+            if let Some(value) = record.get(*col_idx).and_then(|v| v.as_deref()) {
+                if !value.is_empty() {
+                    totals[slot] += 1;
+                    uniques[slot].insert(value.to_owned());
+                }
+            }
+        }
+    }
+
+    Ok(text_cols
+        .iter()
+        .enumerate()
+        .map(|(slot, (_, name))| ColumnStat {
+            name: name.clone(),
+            total: totals[slot],
+            unique: uniques[slot].len(),
+        })
+        .collect())
+}
+
+/// Renders stats as aligned comma-separated rows sorted by unique percentage
+/// ascending (ties: total ascending, then name).
+pub fn format_column_stats(stats: &[ColumnStat]) -> String {
+    let mut rows: Vec<&ColumnStat> = stats.iter().collect();
+    rows.sort_by(|a, b| {
+        a.unique_percent()
+            .total_cmp(&b.unique_percent())
+            .then_with(|| a.total.cmp(&b.total))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let pcts: Vec<String> = rows
+        .iter()
+        .map(|s| format!("{:.2}%", s.unique_percent()))
+        .collect();
+
+    let w_name = rows
+        .iter()
+        .map(|s| s.name.len())
+        .chain(std::iter::once("column".len()))
+        .max()
+        .unwrap_or(0);
+    let w_total = rows
+        .iter()
+        .map(|s| s.total.to_string().len())
+        .chain(std::iter::once("total".len()))
+        .max()
+        .unwrap_or(0);
+    let w_unique = rows
+        .iter()
+        .map(|s| s.unique.to_string().len())
+        .chain(std::iter::once("unique".len()))
+        .max()
+        .unwrap_or(0);
+    let w_pct = pcts
+        .iter()
+        .map(String::len)
+        .chain(std::iter::once("unique%".len()))
+        .max()
+        .unwrap_or(0);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<w_name$}, {:>w_total$}, {:>w_unique$}, {:>w_pct$}\n",
+        "column", "total", "unique", "unique%"
+    ));
+    for (row, pct) in rows.iter().zip(&pcts) {
+        out.push_str(&format!(
+            "{:<w_name$}, {:>w_total$}, {:>w_unique$}, {:>w_pct$}\n",
+            row.name, row.total, row.unique, pct
+        ));
+    }
+    out
 }
 
 fn print_fields(dbf_file: &str, reader: &DbfReader) {
@@ -378,8 +507,16 @@ fn auto_detect_memo(
 
 #[cfg(test)]
 mod tests {
-    use super::unique_table_name;
+    use super::{ColumnStat, format_column_stats, unique_table_name};
     use std::collections::HashSet;
+
+    fn stat(name: &str, total: usize, unique: usize) -> ColumnStat {
+        ColumnStat {
+            name: name.to_string(),
+            total,
+            unique,
+        }
+    }
 
     #[test]
     fn deduplicates_table_names() {
@@ -389,5 +526,38 @@ mod tests {
         assert_eq!(unique_table_name("card", &mut used), "card_3");
         assert_eq!(unique_table_name("orders", &mut used), "orders");
         assert_eq!(unique_table_name("card_2", &mut used), "card_2_2");
+    }
+
+    #[test]
+    fn unique_percent_handles_empty_column() {
+        assert_eq!(stat("empty", 0, 0).unique_percent(), 0.0);
+        assert_eq!(stat("half", 4, 2).unique_percent(), 50.0);
+    }
+
+    #[test]
+    fn column_stats_are_sorted_and_aligned() {
+        let stats = vec![stat("id", 10, 10), stat("town", 10, 2), stat("sex", 10, 1)];
+        let out = format_column_stats(&stats);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "column, total, unique, unique%");
+
+        let names: Vec<&str> = lines[1..]
+            .iter()
+            .map(|l| l.split(',').next().unwrap().trim())
+            .collect();
+        assert_eq!(names, vec!["sex", "town", "id"]);
+
+        // aligned: equal line lengths and equal comma positions
+        assert!(lines.windows(2).all(|w| w[0].len() == w[1].len()));
+        let comma_pos: Vec<usize> = lines.iter().map(|l| l.find(',').unwrap()).collect();
+        assert!(comma_pos.windows(2).all(|w| w[0] == w[1]));
+
+        fn fields(line: &str) -> Vec<&str> {
+            line.split(',').map(str::trim).collect()
+        }
+        assert_eq!(fields(lines[1]), vec!["sex", "10", "1", "10.00%"]);
+        assert_eq!(fields(lines[2]), vec!["town", "10", "2", "20.00%"]);
+        assert_eq!(fields(lines[3]), vec!["id", "10", "10", "100.00%"]);
     }
 }

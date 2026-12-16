@@ -2,9 +2,12 @@
 
 mod common;
 
-use common::{cleanup, foxpro_dbf, foxpro_fpt, plain_dbf, temp_path};
+use common::{cleanup, dupes_dbf, foxpro_dbf, foxpro_fpt, plain_dbf, temp_path};
 use dbf2sqlite::dbf::DbfType;
-use dbf2sqlite::{Args, CliEncoding, DbfReader, MemoReader, SqliteWriter, run};
+use dbf2sqlite::{
+    Args, CliEncoding, ColumnStat, DbfReader, MemoReader, SqliteWriter, column_uniqueness,
+    format_column_stats, run,
+};
 use rusqlite::Connection;
 
 fn row_count(conn: &Connection, table: &str) -> i64 {
@@ -144,6 +147,7 @@ fn run_with_drop_table_keeps_single_copy() {
         index: Vec::new(),
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
+        norm_check: false,
         list_fields: false,
         limit: 0,
     };
@@ -176,6 +180,7 @@ fn run_change_type_col_sql_prints_sql_and_skips_import() {
         index: Vec::new(),
         post_sql: Vec::new(),
         change_type_col_sql: vec!["age".to_string()],
+        norm_check: false,
         list_fields: false,
         limit: 0,
     })
@@ -184,6 +189,74 @@ fn run_change_type_col_sql_prints_sql_and_skips_import() {
     assert!(
         !db_path.exists(),
         "SQL generation mode must not create the database"
+    );
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn norm_check_counts_text_column_uniqueness() {
+    let dbf_path = temp_path("dupes.dbf");
+    std::fs::write(&dbf_path, dupes_dbf()).unwrap();
+
+    let reader = DbfReader::open(dbf_path.to_str().unwrap()).unwrap();
+    let stats = column_uniqueness(dbf_path.to_str().unwrap(), &reader, None).unwrap();
+    assert_eq!(
+        stats,
+        vec![
+            ColumnStat {
+                name: "town".into(),
+                total: 3,
+                unique: 2
+            },
+            ColumnStat {
+                name: "code".into(),
+                total: 4,
+                unique: 4
+            },
+        ]
+    );
+
+    let out = format_column_stats(&stats);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], "column, total, unique, unique%");
+    fn fields(line: &str) -> Vec<&str> {
+        line.split(',').map(str::trim).collect()
+    }
+    assert_eq!(fields(lines[1]), vec!["town", "3", "2", "66.67%"]);
+    assert_eq!(fields(lines[2]), vec!["code", "4", "4", "100.00%"]);
+
+    cleanup(&[dbf_path]);
+}
+
+#[test]
+fn run_norm_check_skips_import() {
+    let dbf_path = temp_path("norm_run.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("norm_run.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: Vec::new(),
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        change_type_col_sql: Vec::new(),
+        norm_check: true,
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap();
+
+    assert!(
+        !db_path.exists(),
+        "--norm-check must not create the database"
     );
     cleanup(&[dbf_path, db_path]);
 }
@@ -214,6 +287,7 @@ fn run_executes_post_sql_files() {
         index: Vec::new(),
         post_sql: vec![sql_path.to_string_lossy().into_owned()],
         change_type_col_sql: Vec::new(),
+        norm_check: false,
         list_fields: false,
         limit: 0,
     })

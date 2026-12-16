@@ -304,7 +304,7 @@ pub fn change_column_type_sql(
     ))
 }
 
-fn sanitize_column_name(name: &str, index: usize) -> String {
+pub(crate) fn sanitize_column_name(name: &str, index: usize) -> String {
     let mut sanitized: String = name
         .chars()
         .map(|c| {

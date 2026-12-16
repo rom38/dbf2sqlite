@@ -80,6 +80,9 @@ dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
 
 # Print reference SQL that converts a column to INTEGER (no import)
 dbf2sqlite input.dbf --change-type-col-sql numibj
+
+# Print uniqueness statistics for text columns (no import)
+dbf2sqlite input.dbf --norm-check
 ```
 
 ### Post-import SQL scripts (`--post-sql`)
@@ -115,6 +118,23 @@ dbf2sqlite card.dbf -o card.sqlite --post-sql change_type.sql
 
 The generated script creates `<table>_new` with the listed columns declared `INTEGER`, copies rows with `CAST(... AS INTEGER)` (text columns are trimmed; empty/blank values become `NULL`, fractional parts are truncated), drops the old table, renames the new one, and ends with `VACUUM`. Column names are matched case-insensitively against both the SQLite column name and the original DBF field name. Indexes/triggers/views referencing the table must be recreated manually.
 
+### Normalization check (`--norm-check`)
+
+Scans text columns (`C` and `V`; memo fields are excluded) of the input DBF file(s) and prints uniqueness statistics, sorted by unique percentage ascending (best candidates for normalization first). Rows are comma-separated and space-padded so every field lines up vertically:
+
+```
+column    , total, unique, unique%
+alc       , 14716,      1,   0.01%
+social    , 14716,      2,   0.01%
+...
+num       , 14716,  14716, 100.00%
+```
+
+- `total` — number of non-empty values, `unique` — number of distinct non-empty values, `unique%` — `unique / total * 100` (`0.00%` for an empty column)
+- Column names are the SQLite column names produced by the converter
+- Multiple input files are printed one block after another, separated by a blank line
+- Exits without importing (the output database is not created)
+
 ## CLI Options
 
 ```
@@ -136,6 +156,7 @@ Options:
       --post-sql <SQL_FILE>       Execute SQL file(s) against the output database after import
       --change-type-col-sql <COLUMN>...
                                   Print reference SQL that changes the given column(s) to INTEGER and exit
+      --norm-check                Print uniqueness stats for text columns and exit
       --list-fields               List fields and exit
       --limit <LIMIT>             Limit records per file (0 = all) [default: 0]
   -h, --help                      Print help

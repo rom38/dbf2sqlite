@@ -95,6 +95,33 @@ pub fn plain_dbf() -> Vec<u8> {
     v
 }
 
+/// dBASE III file with text columns for uniqueness stats:
+/// TOWN has duplicates and one blank value, CODE is unique.
+pub fn dupes_dbf() -> Vec<u8> {
+    let fields: [(&str, u8, u8, u8); 2] = [("TOWN", b'C', 5, 0), ("CODE", b'C', 5, 0)];
+    let record_len: u16 = 1 + 5 + 5;
+    let header_len: u16 = 32 + 32 * fields.len() as u16 + 1;
+
+    let mut v = Vec::new();
+    v.push(0x03);
+    v.extend_from_slice(&[124, 1, 1]);
+    v.extend_from_slice(&4u32.to_le_bytes());
+    v.extend_from_slice(&header_len.to_le_bytes());
+    v.extend_from_slice(&record_len.to_le_bytes());
+    v.resize(32, 0);
+    for (name, ty, len, dec) in fields {
+        push_field(&mut v, name, ty, len, dec);
+    }
+    v.push(0x0D);
+
+    for (town, code) in [("A", "1"), ("A", "2"), ("B", "3"), ("", "4")] {
+        v.push(b' ');
+        push_text(&mut v, town, 5);
+        push_text(&mut v, code, 5);
+    }
+    v
+}
+
 /// FoxPro 0x31 file with 263-byte DBC block: ID C(5), NOTE M(4).
 pub fn foxpro_dbf() -> Vec<u8> {
     let header_len: u16 = 32 + 32 * 2 + 1 + 263;
