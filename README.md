@@ -152,6 +152,20 @@ num       , 14716,  14716, 100.00%
 - Multiple input files are printed one block after another, separated by a blank line
 - Exits without importing (the output database is not created)
 
+### Passing column lists to options
+
+`--text2int`, `--change-type-col-sql` and `--index` take a space-separated list of column names (the flag may also be repeated):
+
+```bash
+dbf2sqlite card.dbf --text2int num code
+dbf2sqlite card.dbf --text2int num --text2int code
+```
+
+- Commas are not separators: `--text2int num,code` is treated as a single column name (`column num,code not found`)
+- These options consume values greedily until the next flag, so put the DBF file(s) first (`dbf2sqlite card.dbf --text2int num`) or separate with `--` (`dbf2sqlite --text2int num -- card.dbf`); otherwise the file name is swallowed as a column name
+- `-t/--table` and `-m/--memo` take exactly one value per occurrence and must be repeated for multiple files: `-t customers -t orders` (`-t customers orders` would make `orders` an input file)
+- Input DBF files are positional and space-separated: `dbf2sqlite a.dbf b.dbf -o db.sqlite`
+
 ## CLI Options
 
 ```
