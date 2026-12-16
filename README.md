@@ -83,6 +83,9 @@ dbf2sqlite input.dbf --change-type-col-sql numibj
 
 # Print uniqueness statistics for text columns (no import)
 dbf2sqlite input.dbf --norm-check
+
+# Store text column as INTEGER (validates all values as 64-bit integers)
+dbf2sqlite input.dbf -o output.sqlite --text2int numibj
 ```
 
 ### Post-import SQL scripts (`--post-sql`)
@@ -117,6 +120,20 @@ dbf2sqlite card.dbf -o card.sqlite --post-sql change_type.sql
 ```
 
 The generated script creates `<table>_new` with the listed columns declared `INTEGER`, copies rows with `CAST(... AS INTEGER)` (text columns are trimmed; empty/blank values become `NULL`, fractional parts are truncated), drops the old table, renames the new one, and ends with `VACUUM`. Column names are matched case-insensitively against both the SQLite column name and the original DBF field name. Indexes/triggers/views referencing the table must be recreated manually.
+
+### Text-to-integer columns (`--text2int`)
+
+Stores the listed text columns (`C`/`V`) as `INTEGER` during import:
+
+```bash
+dbf2sqlite input.dbf -o output.sqlite --text2int numibj
+dbf2sqlite input.dbf -o output.sqlite --text2int num code
+```
+
+- Every non-empty value in the selected columns must be a signed 64-bit integer (`-9223372036854775808`..`9223372036854775807`); leading zeros and surrounding spaces are accepted
+- Validation runs before anything is written: if any value does not match, the command fails with the column, value and record number, and the output database is not created/modified
+- Empty cells become `NULL`; the column is declared `INTEGER`
+- Column names are matched case-insensitively; non-text columns and unknown names are rejected
 
 ### Normalization check (`--norm-check`)
 
@@ -156,6 +173,7 @@ Options:
       --post-sql <SQL_FILE>       Execute SQL file(s) against the output database after import
       --change-type-col-sql <COLUMN>...
                                   Print reference SQL that changes the given column(s) to INTEGER and exit
+      --text2int <COLUMN>...      Store the given text column(s) as INTEGER (non-empty values must fit in i64)
       --norm-check                Print uniqueness stats for text columns and exit
       --list-fields               List fields and exit
       --limit <LIMIT>             Limit records per file (0 = all) [default: 0]

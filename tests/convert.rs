@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{cleanup, dupes_dbf, foxpro_dbf, foxpro_fpt, plain_dbf, temp_path};
+use common::{cleanup, dupes_dbf, foxpro_dbf, foxpro_fpt, plain_dbf, temp_path, text2int_dbf};
 use dbf2sqlite::dbf::DbfType;
 use dbf2sqlite::{
     Args, CliEncoding, ColumnStat, DbfReader, MemoReader, SqliteWriter, column_uniqueness,
@@ -147,6 +147,7 @@ fn run_with_drop_table_keeps_single_copy() {
         index: Vec::new(),
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
+        text2int: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -180,6 +181,7 @@ fn run_change_type_col_sql_prints_sql_and_skips_import() {
         index: Vec::new(),
         post_sql: Vec::new(),
         change_type_col_sql: vec!["age".to_string()],
+        text2int: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -248,6 +250,7 @@ fn run_norm_check_skips_import() {
         index: Vec::new(),
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
+        text2int: Vec::new(),
         norm_check: true,
         list_fields: false,
         limit: 0,
@@ -287,6 +290,7 @@ fn run_executes_post_sql_files() {
         index: Vec::new(),
         post_sql: vec![sql_path.to_string_lossy().into_owned()],
         change_type_col_sql: Vec::new(),
+        text2int: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -344,4 +348,143 @@ fn card_dbf_real_data() {
     assert_eq!(born, "2014-03-13");
 
     cleanup(&[db_path]);
+}
+
+#[test]
+fn run_text2int_converts_columns_to_integer() {
+    let dbf_path = temp_path("text2int.dbf");
+    std::fs::write(&dbf_path, text2int_dbf(false)).unwrap();
+    let db_path = temp_path("text2int.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["nums".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        change_type_col_sql: Vec::new(),
+        text2int: vec!["num".to_string()],
+        norm_check: false,
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    let decl: String = conn
+        .query_row(
+            "SELECT type FROM pragma_table_info('nums') WHERE name = 'num'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(decl, "INTEGER");
+
+    let (ty, val): (String, i64) = conn
+        .query_row(
+            "SELECT typeof(num), num FROM nums WHERE rowid = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ty, "integer");
+    assert_eq!(val, 12_012_100_810_093_321);
+
+    let ty2: String = conn
+        .query_row("SELECT typeof(num) FROM nums WHERE rowid = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ty2, "null"); // empty cell -> NULL
+
+    let (ty3, val3): (String, i64) = conn
+        .query_row(
+            "SELECT typeof(num), num FROM nums WHERE rowid = 3",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ty3, "integer");
+    assert_eq!(val3, -42);
+
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_text2int_rejects_invalid_values_before_creating_db() {
+    let dbf_path = temp_path("text2int_bad.dbf");
+    std::fs::write(&dbf_path, text2int_dbf(true)).unwrap();
+    let db_path = temp_path("text2int_bad.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    let err = run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["nums".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        change_type_col_sql: Vec::new(),
+        text2int: vec!["num".to_string()],
+        norm_check: false,
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("not a 64-bit signed integer"), "got: {msg}");
+    assert!(msg.contains("12x"), "got: {msg}");
+    assert!(
+        !db_path.exists(),
+        "database must not be created on validation error"
+    );
+
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_text2int_rejects_non_text_column() {
+    let dbf_path = temp_path("text2int_numeric.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("text2int_numeric.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    // AGE is a Numeric field, not a text column
+    let err = run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["people".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        change_type_col_sql: Vec::new(),
+        text2int: vec!["age".to_string()],
+        norm_check: false,
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("is not a text column"),
+        "got: {err:#}"
+    );
+    assert!(!db_path.exists());
+
+    cleanup(&[dbf_path, db_path]);
 }

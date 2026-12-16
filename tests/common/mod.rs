@@ -122,6 +122,38 @@ pub fn dupes_dbf() -> Vec<u8> {
     v
 }
 
+/// dBASE III file with a numeric-in-text column NUM C(20) and NAME C(5).
+/// With `bad_value = true`, one NUM value is not a valid integer.
+pub fn text2int_dbf(bad_value: bool) -> Vec<u8> {
+    let fields: [(&str, u8, u8, u8); 2] = [("NUM", b'C', 20, 0), ("NAME", b'C', 5, 0)];
+    let record_len: u16 = 1 + 20 + 5;
+    let header_len: u16 = 32 + 32 * fields.len() as u16 + 1;
+
+    let mut v = Vec::new();
+    v.push(0x03);
+    v.extend_from_slice(&[124, 1, 1]);
+    v.extend_from_slice(&3u32.to_le_bytes());
+    v.extend_from_slice(&header_len.to_le_bytes());
+    v.extend_from_slice(&record_len.to_le_bytes());
+    v.resize(32, 0);
+    for (name, ty, len, dec) in fields {
+        push_field(&mut v, name, ty, len, dec);
+    }
+    v.push(0x0D);
+
+    let nums = [
+        "00012012100810093321",
+        "",
+        if bad_value { "12x" } else { "-42" },
+    ];
+    for (num, name) in nums.iter().zip(["one", "two", "three"]) {
+        v.push(b' ');
+        push_text(&mut v, num, 20);
+        push_text(&mut v, name, 5);
+    }
+    v
+}
+
 /// FoxPro 0x31 file with 263-byte DBC block: ID C(5), NOTE M(4).
 pub fn foxpro_dbf() -> Vec<u8> {
     let header_len: u16 = 32 + 32 * 2 + 1 + 263;

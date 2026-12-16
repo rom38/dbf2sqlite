@@ -1,6 +1,6 @@
 //! SQLite writer for DBF data.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, ToSql, params_from_iter};
 
@@ -11,6 +11,7 @@ use crate::dbf::{DbfField, DbfType};
 /// borrowed from the decoded record.
 #[derive(Clone, Copy)]
 enum SqlValue<'a> {
+    Null,
     Text(&'a str),
     Int(i64),
     Real(f64),
@@ -19,6 +20,7 @@ enum SqlValue<'a> {
 impl ToSql for SqlValue<'_> {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::Borrowed(match *self {
+            SqlValue::Null => ValueRef::Null,
             SqlValue::Text(s) => ValueRef::Text(s.as_bytes()),
             SqlValue::Int(i) => ValueRef::Integer(i),
             SqlValue::Real(f) => ValueRef::Real(f),
@@ -47,6 +49,7 @@ pub struct SqliteWriter {
     table_name: String,
     fields: Vec<DbfField>,
     memo_fields: Vec<usize>,
+    int_columns: Vec<usize>,
     batch_size: usize,
     current_batch: usize,
     columns_sql: String,
@@ -61,6 +64,19 @@ impl SqliteWriter {
         table_name: &str,
         fields: &[DbfField],
         batch_size: usize,
+    ) -> Result<Self> {
+        Self::new_with_int_columns(db_path, table_name, fields, batch_size, &[])
+    }
+
+    /// Like [`SqliteWriter::new`], but declares the columns at indices in
+    /// `int_columns` as `INTEGER`; values for them are parsed as `i64` and
+    /// blank values are stored as `NULL`.
+    pub fn new_with_int_columns(
+        db_path: &str,
+        table_name: &str,
+        fields: &[DbfField],
+        batch_size: usize,
+        int_columns: &[usize],
     ) -> Result<Self> {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
@@ -79,11 +95,12 @@ impl SqliteWriter {
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                format!(
-                    "{} {}",
-                    sanitize_column_name(&f.name, i),
+                let sql_type = if int_columns.contains(&i) {
+                    "INTEGER"
+                } else {
                     f.field_type.to_sqlite_type()
-                )
+                };
+                format!("{} {}", sanitize_column_name(&f.name, i), sql_type)
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -109,6 +126,7 @@ impl SqliteWriter {
             table_name: table_name.to_string(),
             fields: fields.to_vec(),
             memo_fields,
+            int_columns: int_columns.to_vec(),
             batch_size,
             current_batch: 0,
             columns_sql,
@@ -143,6 +161,27 @@ impl SqliteWriter {
         let mut memo_cursor = 0;
 
         for (i, field) in self.fields.iter().enumerate() {
+            if self.int_columns.contains(&i) {
+                let text = values
+                    .get(i)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or("")
+                    .trim();
+                let value = if text.is_empty() {
+                    SqlValue::Null
+                } else {
+                    SqlValue::Int(text.parse::<i64>().with_context(|| {
+                        format!(
+                            "column {}: value {:?} is not a 64-bit signed integer",
+                            sanitize_column_name(&field.name, i),
+                            text
+                        )
+                    })?)
+                };
+                params.push(value);
+                continue;
+            }
+
             let text = if field.field_type == DbfType::Memo {
                 let text = memo_values
                     .get(memo_cursor)
@@ -198,6 +237,39 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Resolves requested column names case-insensitively against both the
+/// sanitized SQLite column names and the original DBF field names.
+pub(crate) fn resolve_column_indices(
+    table: &str,
+    fields: &[DbfField],
+    requested: &[String],
+) -> Result<Vec<usize>> {
+    let sql_names: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| sanitize_column_name(&f.name, i))
+        .collect();
+
+    let mut indices: Vec<usize> = Vec::new();
+    for req in requested {
+        let req = req.trim();
+        let found = sql_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(req))
+            .or_else(|| fields.iter().position(|f| f.name.eq_ignore_ascii_case(req)));
+        let Some(idx) = found else {
+            bail!(
+                "column {req} not found in table {table}; available columns: {}",
+                sql_names.join(", ")
+            );
+        };
+        if !indices.contains(&idx) {
+            indices.push(idx);
+        }
+    }
+    Ok(indices)
+}
+
 /// Builds reference SQL that rebuilds `table` with the requested columns
 /// converted to `INTEGER`.
 ///
@@ -219,23 +291,7 @@ pub fn change_column_type_sql(
         .map(|(i, f)| sanitize_column_name(&f.name, i))
         .collect();
 
-    let mut target_indices: Vec<usize> = Vec::new();
-    for req in requested {
-        let req = req.trim();
-        let found = sql_names
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(req))
-            .or_else(|| fields.iter().position(|f| f.name.eq_ignore_ascii_case(req)));
-        let Some(idx) = found else {
-            bail!(
-                "column {req} not found in table {table}; available columns: {}",
-                sql_names.join(", ")
-            );
-        };
-        if !target_indices.contains(&idx) {
-            target_indices.push(idx);
-        }
-    }
+    let target_indices = resolve_column_indices(table, fields, requested)?;
 
     let table_q = quote_ident(table);
     let new_table_q = quote_ident(&format!("{table}_new"));
@@ -581,6 +637,64 @@ mod tests {
 
         let err = change_column_type_sql("t", &fields, &["missing".to_string()]).unwrap_err();
         assert!(err.to_string().contains("available columns: amount"));
+    }
+
+    #[test]
+    fn int_columns_convert_to_integer_and_null() {
+        let fields = vec![
+            field("Num", DbfType::Character, 20),
+            field("Label", DbfType::Character, 5),
+        ];
+        let mut writer =
+            SqliteWriter::new_with_int_columns(":memory:", "t", &fields, 100, &[0]).unwrap();
+
+        let decl: String = writer
+            .conn
+            .query_row(
+                "SELECT type FROM pragma_table_info('t') WHERE name = 'num'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(decl, "INTEGER");
+
+        writer
+            .insert_record(
+                &[Some("00012012100810093321".into()), Some("a".into())],
+                &[],
+            )
+            .unwrap();
+        writer
+            .insert_record(&[None, Some("b".into())], &[])
+            .unwrap();
+        writer
+            .insert_record(&[Some("   ".into()), Some("c".into())], &[])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let (ty, val): (String, i64) = writer
+            .conn
+            .query_row("SELECT typeof(num), num FROM t WHERE rowid = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(ty, "integer");
+        assert_eq!(val, 12_012_100_810_093_321);
+
+        for rowid in [2, 3] {
+            let ty: String = writer
+                .conn
+                .query_row("SELECT typeof(num) FROM t WHERE rowid = ?1", [rowid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(ty, "null");
+        }
+
+        let err = writer
+            .insert_record(&[Some("12x".into()), Some("d".into())], &[])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("is not a 64-bit signed integer"));
     }
 
     #[test]

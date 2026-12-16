@@ -11,7 +11,7 @@ pub mod sqlite_writer;
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use encoding_rs::{Encoding, IBM866, ISO_8859_5, KOI8_R, UTF_8, WINDOWS_1251, WINDOWS_1252};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -72,6 +72,10 @@ pub struct Args {
     /// Print reference SQL that changes the given column(s) to INTEGER and exit
     #[arg(long, value_name = "COLUMN", num_args = 1..)]
     pub change_type_col_sql: Vec<String>,
+
+    /// Store the given text column(s) as INTEGER (non-empty values must fit in i64)
+    #[arg(long, value_name = "COLUMN", num_args = 1..)]
+    pub text2int: Vec<String>,
 
     /// Print uniqueness stats for text columns and exit
     #[arg(long)]
@@ -152,6 +156,7 @@ pub fn run(args: Args) -> Result<()> {
         index,
         post_sql,
         change_type_col_sql,
+        text2int,
         norm_check,
         list_fields,
         limit,
@@ -225,6 +230,11 @@ pub fn run(args: Args) -> Result<()> {
             continue;
         }
 
+        let int_columns = resolve_text2int_columns(&table_name, &reader.fields, &text2int)?;
+        if !int_columns.is_empty() {
+            validate_text2int(dbf_file, &reader, encoding, &int_columns)?;
+        }
+
         let memo_reader = match memo.get(file_idx).filter(|m| !m.is_empty()) {
             Some(path) => Some(
                 MemoReader::open(path, reader.header.version, Some(encoding))
@@ -233,8 +243,14 @@ pub fn run(args: Args) -> Result<()> {
             None => auto_detect_memo(dbf_file, reader.header.version, encoding),
         };
 
-        let mut writer = SqliteWriter::new(&output_path, &table_name, &reader.fields, batch_size)
-            .with_context(|| format!("failed to create table {table_name}"))?;
+        let mut writer = SqliteWriter::new_with_int_columns(
+            &output_path,
+            &table_name,
+            &reader.fields,
+            batch_size,
+            &int_columns,
+        )
+        .with_context(|| format!("failed to create table {table_name}"))?;
         if drop_table {
             writer.reset_table()?;
         }
@@ -392,6 +408,59 @@ pub fn column_uniqueness(
             unique: uniques[slot].len(),
         })
         .collect())
+}
+
+/// Resolves `--text2int` column names and checks that they refer to text
+/// (`C`/`V`) fields.
+fn resolve_text2int_columns(
+    table: &str,
+    fields: &[DbfField],
+    requested: &[String],
+) -> Result<Vec<usize>> {
+    let indices = sqlite_writer::resolve_column_indices(table, fields, requested)?;
+    for (i, field) in fields.iter().enumerate() {
+        if indices.contains(&i)
+            && !matches!(field.field_type, DbfType::Character | DbfType::VarChar)
+        {
+            bail!(
+                "column {} is not a text column ({:?}); --text2int accepts Character/VarChar fields",
+                sqlite_writer::sanitize_column_name(&field.name, i),
+                field.field_type
+            );
+        }
+    }
+    Ok(indices)
+}
+
+/// Validates that every non-empty value in `int_columns` parses as `i64`.
+fn validate_text2int(
+    dbf_file: &str,
+    reader: &DbfReader,
+    encoding: &'static Encoding,
+    int_columns: &[usize],
+) -> Result<()> {
+    let names: Vec<String> = int_columns
+        .iter()
+        .map(|&i| sqlite_writer::sanitize_column_name(&reader.fields[i].name, i))
+        .collect();
+
+    for (row, record) in reader.records(dbf_file, Some(encoding))?.enumerate() {
+        let record = record?;
+        for (slot, &col) in int_columns.iter().enumerate() {
+            if let Some(value) = record.get(col).and_then(|v| v.as_deref()) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() && trimmed.parse::<i64>().is_err() {
+                    bail!(
+                        "column {}: value {:?} in record {} is not a 64-bit signed integer",
+                        names[slot],
+                        value,
+                        row + 1
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Renders stats as aligned comma-separated rows sorted by unique percentage
