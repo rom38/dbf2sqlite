@@ -137,17 +137,18 @@ dbf2sqlite input.dbf -o output.sqlite --text2int num code
 
 ### Normalization check (`--norm-check`)
 
-Scans text columns (`C` and `V`; memo fields are excluded) of the input DBF file(s) and prints uniqueness statistics, sorted by unique percentage ascending (best candidates for normalization first). Rows are comma-separated and space-padded so every field lines up vertically:
+Scans text columns (`C` and `V`; memo fields are excluded) of the input DBF file(s) and prints uniqueness statistics, sorted by `score` descending (best candidates for normalization first). Rows are comma-separated and space-padded so every field lines up vertically:
 
 ```
-column    , total, unique, unique%
-alc       , 14716,      1,   0.01%
-social    , 14716,      2,   0.01%
+column    , total, unique, unique%,     score
+placebir  , 14434,   1284,   8.90%, 397045.46
+compnew   , 14716,      4,   0.03%, 220680.00
 ...
-num       , 14716,  14716, 100.00%
 ```
 
-- `total` — number of non-empty values, `unique` — number of distinct non-empty values, `unique%` — `unique / total * 100` (`0.00%` for an empty column)
+- `total` — number of non-empty values, `unique` — number of distinct non-empty values
+- `unique%` — `unique / total * 100` (`0.00%` for an empty column)
+- `score` — `(total - unique) * average value length`, where the average length is measured in characters over non-empty values (`0.00` for an empty or all-unique column)
 - Column names are the SQLite column names produced by the converter
 - Multiple input files are printed one block after another, separated by a blank line
 - Exits without importing (the output database is not created)

@@ -208,12 +208,14 @@ fn norm_check_counts_text_column_uniqueness() {
             ColumnStat {
                 name: "town".into(),
                 total: 3,
-                unique: 2
+                unique: 2,
+                total_chars: 3
             },
             ColumnStat {
                 name: "code".into(),
                 total: 4,
-                unique: 4
+                unique: 4,
+                total_chars: 4
             },
         ]
     );
@@ -221,12 +223,12 @@ fn norm_check_counts_text_column_uniqueness() {
     let out = format_column_stats(&stats);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 3);
-    assert_eq!(lines[0], "column, total, unique, unique%");
+    assert_eq!(lines[0], "column, total, unique, unique%, score");
     fn fields(line: &str) -> Vec<&str> {
         line.split(',').map(str::trim).collect()
     }
-    assert_eq!(fields(lines[1]), vec!["town", "3", "2", "66.67%"]);
-    assert_eq!(fields(lines[2]), vec!["code", "4", "4", "100.00%"]);
+    assert_eq!(fields(lines[1]), vec!["town", "3", "2", "66.67%", "1.00"]);
+    assert_eq!(fields(lines[2]), vec!["code", "4", "4", "100.00%", "0.00"]);
 
     cleanup(&[dbf_path]);
 }

@@ -357,6 +357,8 @@ pub struct ColumnStat {
     pub name: String,
     pub total: usize,
     pub unique: usize,
+    /// Sum of character lengths of all non-empty values.
+    pub total_chars: usize,
 }
 
 impl ColumnStat {
@@ -367,6 +369,20 @@ impl ColumnStat {
         } else {
             self.unique as f64 * 100.0 / self.total as f64
         }
+    }
+
+    /// Average character length of non-empty values (0.0 when empty).
+    pub fn average_length(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.total_chars as f64 / self.total as f64
+        }
+    }
+
+    /// Normalization score: `(total - unique) * average_length`.
+    pub fn score(&self) -> f64 {
+        (self.total - self.unique) as f64 * self.average_length()
     }
 }
 
@@ -385,6 +401,7 @@ pub fn column_uniqueness(
         .collect();
 
     let mut totals = vec![0usize; text_cols.len()];
+    let mut total_chars = vec![0usize; text_cols.len()];
     let mut uniques: Vec<HashSet<String>> = vec![HashSet::new(); text_cols.len()];
 
     for record in reader.records(dbf_file, encoding)? {
@@ -393,6 +410,7 @@ pub fn column_uniqueness(
             if let Some(value) = record.get(*col_idx).and_then(|v| v.as_deref()) {
                 if !value.is_empty() {
                     totals[slot] += 1;
+                    total_chars[slot] += value.chars().count();
                     uniques[slot].insert(value.to_owned());
                 }
             }
@@ -406,6 +424,7 @@ pub fn column_uniqueness(
             name: name.clone(),
             total: totals[slot],
             unique: uniques[slot].len(),
+            total_chars: total_chars[slot],
         })
         .collect())
 }
@@ -463,14 +482,14 @@ fn validate_text2int(
     Ok(())
 }
 
-/// Renders stats as aligned comma-separated rows sorted by unique percentage
-/// ascending (ties: total ascending, then name).
+/// Renders stats as aligned comma-separated rows sorted by `score` descending
+/// (ties: total descending, then name).
 pub fn format_column_stats(stats: &[ColumnStat]) -> String {
     let mut rows: Vec<&ColumnStat> = stats.iter().collect();
     rows.sort_by(|a, b| {
-        a.unique_percent()
-            .total_cmp(&b.unique_percent())
-            .then_with(|| a.total.cmp(&b.total))
+        b.score()
+            .total_cmp(&a.score())
+            .then_with(|| b.total.cmp(&a.total))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -478,6 +497,7 @@ pub fn format_column_stats(stats: &[ColumnStat]) -> String {
         .iter()
         .map(|s| format!("{:.2}%", s.unique_percent()))
         .collect();
+    let scores: Vec<String> = rows.iter().map(|s| format!("{:.2}", s.score())).collect();
 
     let w_name = rows
         .iter()
@@ -503,16 +523,22 @@ pub fn format_column_stats(stats: &[ColumnStat]) -> String {
         .chain(std::iter::once("unique%".len()))
         .max()
         .unwrap_or(0);
+    let w_score = scores
+        .iter()
+        .map(String::len)
+        .chain(std::iter::once("score".len()))
+        .max()
+        .unwrap_or(0);
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<w_name$}, {:>w_total$}, {:>w_unique$}, {:>w_pct$}\n",
-        "column", "total", "unique", "unique%"
+        "{:<w_name$}, {:>w_total$}, {:>w_unique$}, {:>w_pct$}, {:>w_score$}\n",
+        "column", "total", "unique", "unique%", "score"
     ));
-    for (row, pct) in rows.iter().zip(&pcts) {
+    for ((row, pct), score) in rows.iter().zip(&pcts).zip(&scores) {
         out.push_str(&format!(
-            "{:<w_name$}, {:>w_total$}, {:>w_unique$}, {:>w_pct$}\n",
-            row.name, row.total, row.unique, pct
+            "{:<w_name$}, {:>w_total$}, {:>w_unique$}, {:>w_pct$}, {:>w_score$}\n",
+            row.name, row.total, row.unique, pct, score
         ));
     }
     out
@@ -579,11 +605,12 @@ mod tests {
     use super::{ColumnStat, format_column_stats, unique_table_name};
     use std::collections::HashSet;
 
-    fn stat(name: &str, total: usize, unique: usize) -> ColumnStat {
+    fn stat(name: &str, total: usize, unique: usize, total_chars: usize) -> ColumnStat {
         ColumnStat {
             name: name.to_string(),
             total,
             unique,
+            total_chars,
         }
     }
 
@@ -598,24 +625,35 @@ mod tests {
     }
 
     #[test]
-    fn unique_percent_handles_empty_column() {
-        assert_eq!(stat("empty", 0, 0).unique_percent(), 0.0);
-        assert_eq!(stat("half", 4, 2).unique_percent(), 50.0);
+    fn unique_percent_and_score_handle_empty_column() {
+        let empty = stat("empty", 0, 0, 0);
+        assert_eq!(empty.unique_percent(), 0.0);
+        assert_eq!(empty.average_length(), 0.0);
+        assert_eq!(empty.score(), 0.0);
+
+        let half = stat("half", 4, 2, 8);
+        assert_eq!(half.unique_percent(), 50.0);
+        assert_eq!(half.average_length(), 2.0);
+        assert_eq!(half.score(), 4.0);
     }
 
     #[test]
-    fn column_stats_are_sorted_and_aligned() {
-        let stats = vec![stat("id", 10, 10), stat("town", 10, 2), stat("sex", 10, 1)];
+    fn column_stats_are_sorted_by_score_and_aligned() {
+        let stats = vec![
+            stat("id", 10, 10, 30),
+            stat("town", 10, 2, 50),
+            stat("sex", 10, 1, 30),
+        ];
         let out = format_column_stats(&stats);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0], "column, total, unique, unique%");
+        assert_eq!(lines[0], "column, total, unique, unique%, score");
 
         let names: Vec<&str> = lines[1..]
             .iter()
             .map(|l| l.split(',').next().unwrap().trim())
             .collect();
-        assert_eq!(names, vec!["sex", "town", "id"]);
+        assert_eq!(names, vec!["town", "sex", "id"]); // score 40, 27, 0
 
         // aligned: equal line lengths and equal comma positions
         assert!(lines.windows(2).all(|w| w[0].len() == w[1].len()));
@@ -625,8 +663,8 @@ mod tests {
         fn fields(line: &str) -> Vec<&str> {
             line.split(',').map(str::trim).collect()
         }
-        assert_eq!(fields(lines[1]), vec!["sex", "10", "1", "10.00%"]);
-        assert_eq!(fields(lines[2]), vec!["town", "10", "2", "20.00%"]);
-        assert_eq!(fields(lines[3]), vec!["id", "10", "10", "100.00%"]);
+        assert_eq!(fields(lines[1]), vec!["town", "10", "2", "20.00%", "40.00"]);
+        assert_eq!(fields(lines[2]), vec!["sex", "10", "1", "10.00%", "27.00"]);
+        assert_eq!(fields(lines[3]), vec!["id", "10", "10", "100.00%", "0.00"]);
     }
 }
