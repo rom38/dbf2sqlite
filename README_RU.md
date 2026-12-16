@@ -82,6 +82,28 @@ dbf2sqlite input.dbf -o output.sqlite --index id --index name
 dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
 ```
 
+### SQL-скрипты после импорта (`--post-sql`)
+
+После импорта всех DBF-файлов (не выполняется с `--list-fields`) каждый SQL-файл выполняется на выходной базе пакетно, как в `sqlite3_exec` (`execute_batch`). В одном файле может быть несколько SQL-команд, разделённых `;`; поддерживаются комментарии `--` и `/* */`.
+
+```sql
+-- post.sql
+CREATE TABLE summary AS SELECT COUNT(*) AS total FROM customers;
+CREATE INDEX idx_customers_name ON customers(name);
+UPDATE customers SET name = trim(name);
+```
+
+```bash
+dbf2sqlite customers.dbf -o db.sqlite --post-sql post.sql
+dbf2sqlite customers.dbf -o db.sqlite --post-sql 01_cleanup.sql --post-sql 02_report.sql
+```
+
+Примечания:
+- Команды в файле выполняются по порядку; при первой ошибке выполнение останавливается и команда завершается с ошибкой (`failed to execute SQL file ...`)
+- Несколько файлов `--post-sql` выполняются в указанном порядке
+- Транзакции (`BEGIN; ...; COMMIT;`) и триггеры с `;` внутри `BEGIN ... END` работают
+- Поддерживаются только SQL-команды — dot-команды `sqlite3` (`.mode`, `.dump`, `.read`) не поддерживаются
+
 ## Параметры командной строки
 
 ```
