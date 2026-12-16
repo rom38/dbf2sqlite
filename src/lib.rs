@@ -68,6 +68,10 @@ pub struct Args {
     #[arg(long, value_name = "SQL_FILE")]
     pub post_sql: Vec<String>,
 
+    /// Print reference SQL that changes the given column(s) to INTEGER and exit
+    #[arg(long, value_name = "COLUMN", num_args = 1..)]
+    pub change_type_col_sql: Vec<String>,
+
     /// List fields and exit
     #[arg(long)]
     pub list_fields: bool,
@@ -142,6 +146,7 @@ pub fn run(args: Args) -> Result<()> {
         drop_table,
         index,
         post_sql,
+        change_type_col_sql,
         list_fields,
         limit,
     } = args;
@@ -192,6 +197,16 @@ pub fn run(args: Args) -> Result<()> {
 
         if list_fields {
             print_fields(dbf_file, &reader);
+            continue;
+        }
+
+        if !change_type_col_sql.is_empty() {
+            let sql = sqlite_writer::change_column_type_sql(
+                &table_name,
+                &reader.fields,
+                &change_type_col_sql,
+            )?;
+            println!("{sql}");
             continue;
         }
 
@@ -280,7 +295,7 @@ pub fn run(args: Args) -> Result<()> {
         total_imported += imported;
     }
 
-    if !list_fields {
+    if !list_fields && change_type_col_sql.is_empty() {
         if !post_sql.is_empty() {
             apply_post_sql(&output_path, &post_sql)?;
         }

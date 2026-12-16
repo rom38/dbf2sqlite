@@ -77,6 +77,9 @@ dbf2sqlite input.dbf -o output.sqlite --index id --index name
 
 # Run an SQL script against the output database after import
 dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
+
+# Print reference SQL that converts a column to INTEGER (no import)
+dbf2sqlite input.dbf --change-type-col-sql numibj
 ```
 
 ### Post-import SQL scripts (`--post-sql`)
@@ -101,6 +104,17 @@ Notes:
 - Transactions (`BEGIN; ...; COMMIT;`) and triggers with `;` inside `BEGIN ... END` work
 - Only SQL statements are supported — `sqlite3` dot-commands (`.mode`, `.dump`, `.read`) are not
 
+### Type-change SQL generator (`--change-type-col-sql`)
+
+Prints a ready-to-use table-rebuild script and exits without creating a database. Typical flow: generate the script, save it, then apply it with `--post-sql`.
+
+```bash
+dbf2sqlite card.dbf -t card --change-type-col-sql numibj > change_type.sql
+dbf2sqlite card.dbf -o card.sqlite --post-sql change_type.sql
+```
+
+The generated script creates `<table>_new` with the listed columns declared `INTEGER`, copies rows with `CAST(... AS INTEGER)` (text columns are trimmed; empty/blank values become `NULL`, fractional parts are truncated), drops the old table, renames the new one, and ends with `VACUUM`. Column names are matched case-insensitively against both the SQLite column name and the original DBF field name. Indexes/triggers/views referencing the table must be recreated manually.
+
 ## CLI Options
 
 ```
@@ -120,6 +134,8 @@ Options:
       --drop-table                Drop tables if exist before creating
       --index <COLUMNS>...        Create indexes on specified columns (all tables)
       --post-sql <SQL_FILE>       Execute SQL file(s) against the output database after import
+      --change-type-col-sql <COLUMN>...
+                                  Print reference SQL that changes the given column(s) to INTEGER and exit
       --list-fields               List fields and exit
       --limit <LIMIT>             Limit records per file (0 = all) [default: 0]
   -h, --help                      Print help

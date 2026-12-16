@@ -143,6 +143,7 @@ fn run_with_drop_table_keeps_single_copy() {
         drop_table: true,
         index: Vec::new(),
         post_sql: Vec::new(),
+        change_type_col_sql: Vec::new(),
         list_fields: false,
         limit: 0,
     };
@@ -153,6 +154,37 @@ fn run_with_drop_table_keeps_single_copy() {
     let conn = Connection::open(&db_path).unwrap();
     assert_eq!(row_count(&conn, "people"), 2); // not 4: table was reset
 
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_change_type_col_sql_prints_sql_and_skips_import() {
+    let dbf_path = temp_path("sqlgen.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("sqlgen.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["people".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        change_type_col_sql: vec!["age".to_string()],
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap();
+
+    assert!(
+        !db_path.exists(),
+        "SQL generation mode must not create the database"
+    );
     cleanup(&[dbf_path, db_path]);
 }
 
@@ -181,6 +213,7 @@ fn run_executes_post_sql_files() {
         drop_table: false,
         index: Vec::new(),
         post_sql: vec![sql_path.to_string_lossy().into_owned()],
+        change_type_col_sql: Vec::new(),
         list_fields: false,
         limit: 0,
     })

@@ -80,6 +80,9 @@ dbf2sqlite input.dbf -o output.sqlite --index id --index name
 
 # Выполнить SQL-скрипт после импорта
 dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
+
+# Напечатать референсный SQL для преобразования колонки в INTEGER (без импорта)
+dbf2sqlite input.dbf --change-type-col-sql numibj
 ```
 
 ### SQL-скрипты после импорта (`--post-sql`)
@@ -104,6 +107,17 @@ dbf2sqlite customers.dbf -o db.sqlite --post-sql 01_cleanup.sql --post-sql 02_re
 - Транзакции (`BEGIN; ...; COMMIT;`) и триггеры с `;` внутри `BEGIN ... END` работают
 - Поддерживаются только SQL-команды — dot-команды `sqlite3` (`.mode`, `.dump`, `.read`) не поддерживаются
 
+### Генератор SQL для смены типа колонок (`--change-type-col-sql`)
+
+Печатает готовый скрипт пересборки таблицы и завершается, не создавая базу. Типичный сценарий: сгенерировать скрипт, сохранить его и применить через `--post-sql`.
+
+```bash
+dbf2sqlite card.dbf -t card --change-type-col-sql numibj > change_type.sql
+dbf2sqlite card.dbf -o card.sqlite --post-sql change_type.sql
+```
+
+Сгенерированный скрипт создаёт `<table>_new` с указанными колонками типа `INTEGER`, копирует строки через `CAST(... AS INTEGER)` (текстовые колонки обрезаются `TRIM`; пустые значения становятся `NULL`, дробная часть отбрасывается), удаляет старую таблицу, переименовывает новую и завершается `VACUUM`. Имена колонок сравниваются регистронезависимо как с именем колонки в SQLite, так и с исходным именем поля DBF. Индексы/триггеры/вьюхи, ссылающиеся на таблицу, нужно пересоздать вручную.
+
 ## Параметры командной строки
 
 ```
@@ -123,6 +137,8 @@ dbf2sqlite customers.dbf -o db.sqlite --post-sql 01_cleanup.sql --post-sql 02_re
       --drop-table                Удалить таблицу перед созданием
       --index <COLUMNS>...        Создать индексы по указанным колонкам (для всех таблиц)
       --post-sql <SQL_FILE>       Выполнить SQL-файл(ы) после импорта
+      --change-type-col-sql <COLUMN>...
+                                  Напечатать референсный SQL для смены типа колонок на INTEGER и выйти
       --list-fields               Показать поля и выйти
       --limit <LIMIT>             Ограничить число записей на файл (0 = все) [по умолчанию: 0]
   -h, --help                      Справка
