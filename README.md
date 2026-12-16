@@ -1,5 +1,7 @@
 # dbf2sqlite
 
+**English** | [Русский](README_RU.md)
+
 High-performance FoxPro/XBase DBF to SQLite converter written in Rust.
 
 Repository: <https://github.com/rom38/dbf2sqlite>

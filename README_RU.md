@@ -1,0 +1,166 @@
+# dbf2sqlite
+
+[English](README.md) | **Русский**
+
+Высокопроизводительный конвертер FoxPro/XBase DBF в SQLite, написанный на Rust.
+
+Репозиторий: <https://github.com/rom38/dbf2sqlite>
+
+Основан на алгоритмах [pgdbf](https://github.com/kstrauser/pgdbf) Кирка Страузера (Kirk Strauser).
+
+## Возможности
+
+- **Прямая запись в SQLite** — без промежуточного SQL-дампа
+- **Несколько DBF-файлов** в одну базу SQLite
+- **Форматы FoxPro/Visual FoxPro DBF** (сигнатуры 0x30, 0x31, 0x32, 0x33, 0x43, 0x63, 0x8b, 0xcb, 0xfb)
+- **Поддержка memo-файлов** (.fpt/.FPT определяются автоматически)
+- **Пропуск удалённых записей** (флаг `*`)
+- **Режим WAL** для быстрой массовой вставки
+- **Перекодировка символов** (по умолчанию CP1251; поддерживаются UTF-8, CP1252, CP866, ISO-8859-1, ISO-8859-5, KOI8-R)
+- **Индикатор прогресса**
+- **Настраиваемый размер батча** вставки
+- **SQL-скрипты после импорта** (`--post-sql file.sql`, можно повторять)
+- **Кроссплатформенность**: Linux, Windows, macOS
+
+## Установка
+
+### Готовые бинарники
+Скачайте сборку для вашей платформы со страницы [Releases](https://github.com/rom38/dbf2sqlite/releases).
+
+### Сборка из исходников (Linux/macOS)
+```bash
+git clone https://github.com/rom38/dbf2sqlite
+cd dbf2sqlite
+cargo build --release
+# Бинарник: ./target/release/dbf2sqlite
+```
+
+### Кросс-компиляция под Windows (из Linux)
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install mingw-w64  # или аналог
+cargo build --release --target x86_64-pc-windows-gnu
+# Бинарник: ./target/x86_64-pc-windows-gnu/release/dbf2sqlite.exe
+```
+
+## Использование
+
+### Один файл
+```bash
+dbf2sqlite input.dbf -o output.sqlite
+dbf2sqlite input.dbf -o output.sqlite --progress
+dbf2sqlite input.dbf -t mytable -o output.sqlite
+```
+
+### Несколько файлов в одну базу
+```bash
+# Имена таблиц из имён файлов (дубли получают суффикс _2, _3...)
+dbf2sqlite customers.dbf orders.dbf products.dbf -o database.sqlite --progress
+
+# Свои имена таблиц
+dbf2sqlite file1.dbf file2.dbf -o database.sqlite -t customers -t orders --progress
+```
+
+### Прочие ключи
+```bash
+# Показать поля без импорта
+dbf2sqlite input.dbf --list-fields
+
+# Указать кодировку (для файлов не в CP1251)
+dbf2sqlite input.dbf -o output.sqlite --encoding utf8
+
+# Ограничить число записей (для проверки)
+dbf2sqlite input.dbf -o output.sqlite --limit 100
+
+# Пересоздать существующую таблицу
+dbf2sqlite input.dbf -o output.sqlite --drop-table
+
+# Создать индексы
+dbf2sqlite input.dbf -o output.sqlite --index id --index name
+
+# Выполнить SQL-скрипт после импорта
+dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
+```
+
+## Параметры командной строки
+
+```
+Использование: dbf2sqlite [OPTIONS] [DBF_FILE]...
+
+Аргументы:
+  [DBF_FILE]...    Путь(и) к входным DBF-файлам; минимум один файл
+
+Опции:
+  -o, --output <SQLITE_FILE>      Выходной файл SQLite
+  -t, --table <TABLE_NAME>        Имя таблицы (по умолчанию из имени файла)
+  -m, --memo <MEMO_FILE>          Файл memo (по умолчанию ищется .fpt/.FPT рядом)
+  -e, --encoding <ENCODING>       Кодировка [по умолчанию: cp1251]
+                                  [значения: cp1252, utf8, cp866, cp1251, iso8859-1, iso8859-5, koi8r]
+      --batch-size <BATCH_SIZE>   Размер батча вставки [по умолчанию: 1000]
+  -p, --progress                  Показывать индикатор прогресса
+      --drop-table                Удалить таблицу перед созданием
+      --index <COLUMNS>...        Создать индексы по указанным колонкам (для всех таблиц)
+      --post-sql <SQL_FILE>       Выполнить SQL-файл(ы) после импорта
+      --list-fields               Показать поля и выйти
+      --limit <LIMIT>             Ограничить число записей на файл (0 = все) [по умолчанию: 0]
+  -h, --help                      Справка
+  -V, --version                   Версия
+```
+
+## Соответствие типов
+
+| Тип DBF | Описание | Тип SQLite |
+|---------|----------|------------|
+| C | Character | TEXT |
+| V | VarChar | TEXT |
+| N | Numeric | REAL |
+| F | Float | REAL |
+| D | Date | TEXT (YYYY-MM-DD) |
+| T | DateTime | TEXT (YYYY-MM-DD HH:MM:SS) |
+| B | Double | REAL |
+| I | Integer | INTEGER |
+| L | Logical | INTEGER (0/1) |
+| M | Memo | TEXT |
+| Y | Currency | REAL |
+| G | General | BLOB |
+| P | Picture | BLOB |
+| @ | Blob | BLOB |
+
+## Использование как библиотеки
+
+Крейт можно использовать как библиотеку (`dbf`, `memo`, `sqlite_writer`, `run`):
+
+```rust
+use dbf2sqlite::{DbfReader, SqliteWriter};
+
+let reader = DbfReader::open("card.dbf")?;
+let mut writer = SqliteWriter::new("card.sqlite", "card", &reader.fields, 1000)?;
+for record in reader.records("card.dbf", Some(encoding_rs::WINDOWS_1251))? {
+    writer.insert_record(&record?, &[])?;
+}
+writer.finish()?;
+```
+
+## Производительность
+
+- Режим SQLite WAL для быстрой массовой вставки
+- Memo-файлы читаются через mmap
+- Батчевая вставка (настраиваемый размер)
+- Привязка параметров без промежуточных копий строк
+- Индикатор прогресса на базе indicatif
+- Замер: `card.dbf` (14716 строк × 105 полей, CP1251) конвертируется ~7 с на aarch64
+
+## Кодировки
+
+По умолчанию используется **CP1251** (Windows Cyrillic) — наиболее распространённая кодировка FoxPro-данных в регионе СНГ.
+
+Другие кодировки:
+```bash
+dbf2sqlite input.dbf -o out.sqlite --encoding utf8
+dbf2sqlite input.dbf -o out.sqlite --encoding cp1252
+dbf2sqlite input.dbf -o out.sqlite --encoding cp866
+```
+
+## Лицензия
+
+GPL-3.0-or-later (как и pgdbf)
