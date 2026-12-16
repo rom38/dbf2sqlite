@@ -363,27 +363,27 @@ flowchart TD
     VersionCheck -->|No| DbcSkip0[dbc_skip = 0]
     DbcSkip263 --> FixedSize[fixed_size = 32 + dbc_skip + 1]
     DbcSkip0 --> FixedSize
-    FixedSize --> CheckSize{header_length >= fixed_size?}
-    CheckSize -->|No| ErrSmall[Error: header length too small]
+    FixedSize --> CheckSize{"header_length >= fixed_size?"}
+    CheckSize -->|No| ErrSmall["Error: header length too small"]
     CheckSize -->|Yes| FieldArea[header_data_size = header_length - fixed_size]
     FieldArea --> CheckMultiple{header_data_size % 32 == 0?}
-    CheckMultiple -->|No| ErrMultiple[Error: descriptor area not a multiple of 32]
+    CheckMultiple -->|No| ErrMultiple["Error: descriptor area not a multiple of 32"]
     CheckMultiple -->|Yes| CalcFields[field_count = header_data_size / 32]
     CalcFields --> ReadFields[Read Field Descriptors 32 bytes each]
     ReadFields --> ReadTerminator[Read Terminator Byte]
     ReadTerminator --> CheckTerminator{terminator == 0x0D?}
-    CheckTerminator -->|No| ErrTerm[Error: invalid field terminator]
-    CheckTerminator -->|Yes| CheckRecLen{1 + sum field lengths <= record_length?}
-    CheckRecLen -->|No| ErrRecLen[Error: field lengths exceed record length]
-    CheckRecLen -->|Yes| ReturnParsed[Return ParsedHeader: header, fields, dbc_skip]
-    ReturnParsed -->|DbfReader::open| DoneMeta([Metadata ready: header + fields])
-    ReturnParsed -->|DbfRecordIter::new| SkipDBC{dbc_skip > 0?}
+    CheckTerminator -->|No| ErrTerm["Error: invalid field terminator"]
+    CheckTerminator -->|Yes| CheckRecLen{"1 + sum field lengths <= record_length?"}
+    CheckRecLen -->|No| ErrRecLen["Error: field lengths exceed record length"]
+    CheckRecLen -->|Yes| ReturnParsed["Return ParsedHeader: header, fields, dbc_skip"]
+    ReturnParsed -->|DbfReader::open| DoneMeta(["Metadata ready: header + fields"])
+    ReturnParsed -->|DbfRecordIter::new| SkipDBC{"dbc_skip > 0?"}
     SkipDBC -->|Yes| SeekDBC[Seek Current + dbc_skip]
     SkipDBC -->|No| VerifyPos[stream_position]
     SeekDBC --> VerifyPos
     VerifyPos --> CheckPos{pos == header_length?}
-    CheckPos -->|No| ErrPos[Error: unexpected position after header]
-    CheckPos -->|Yes| CreateIter[Create DbfRecordIter: encoding or WINDOWS_1252]
+    CheckPos -->|No| ErrPos["Error: unexpected position after header"]
+    CheckPos -->|Yes| CreateIter["Create DbfRecordIter: encoding or WINDOWS_1252"]
     CreateIter --> Done([Ready to Iterate Records])
 ```
 
@@ -472,14 +472,14 @@ flowchart TD
 #### Mermaid
 ```mermaid
 flowchart TD
-    Next([Iterator::next]) --> CheckEOF{current_record >= record_count?}
+    Next([Iterator::next]) --> CheckEOF{"current_record >= record_count?"}
     CheckEOF -->|Yes| ReturnNone[Return None]
     CheckEOF -->|No| ReadRecord[Read record_size bytes]
     ReadRecord --> CheckRead{Read Success?}
     CheckRead -->|EOF| ReturnNone
     CheckRead -->|Error| ReturnErr[Return Error]
     CheckRead -->|OK| IncRecord[current_record++]
-    IncRecord --> CheckDeleted{record_data[0] == '*'?}
+    IncRecord --> CheckDeleted{"record_data[0] == '*'?"}
     CheckDeleted -->|Yes| Next[Recurse to next]
     CheckDeleted -->|No| ParseFields[Parse Fields]
     ParseFields --> LoopFields[For each field]
@@ -492,7 +492,7 @@ flowchart TD
     MatchType -->|DateTime| ParseDT[Parse Julian + ms]
     MatchType -->|Double| ParseF64[LE bytes to f64]
     MatchType -->|Integer| ParseI32[LE bytes to i32]
-    MatchType -->|Logical| ParseBool[Y/T=1, N/F=0]
+    MatchType -->|Logical| ParseBool["Y/T=1, N/F=0"]
     MatchType -->|Currency| ParseCurr[LE i64 / 10000]
     MatchType -->|Memo| ParseMemo[Block Number]
     MatchType -->|Binary| ToHex[Hex Encode]
@@ -509,7 +509,7 @@ flowchart TD
     ToHex --> PushResult
     PushResult --> MoreFields{More fields?}
     MoreFields -->|Yes| LoopFields
-    MoreFields -->|No| ReturnOk[Return Ok(results)]
+    MoreFields -->|No| ReturnOk["Return Ok(results)"]
 ```
 
 #### ASCII Diagram
@@ -626,13 +626,13 @@ flowchart TD
     SwitchType -->|DateTime| DTDecode[LE julian_days + LE millis]
     SwitchType -->|Double| DblDecode[LE bytes to f64]
     SwitchType -->|Integer| IntDecode[LE bytes to i32]
-    SwitchType -->|Logical| LogDecode[Y/T/y/t=1, else 0]
+    SwitchType -->|Logical| LogDecode["Y/T/y/t=1, else 0"]
     SwitchType -->|Currency| CurDecode[LE bytes to i64 / 10000]
-    SwitchType -->|Memo| MemoDecode[4 bytes=LE i32, else ASCII]
+    SwitchType -->|Memo| MemoDecode["4 bytes=LE i32, else ASCII"]
     SwitchType -->|General/Picture/Blob/VarBinary| HexDecode[hex::encode]
     SwitchType -->|Unknown| UnkDecode[encoding.decode + trim]
 
-    CharDecode --> ReturnStr[Return Some(String)]
+    CharDecode --> ReturnStr["Return Some(String)"]
     NumDecode --> ReturnStr
     DateDecode --> ReturnStr
     DTDecode --> ReturnStr
@@ -708,7 +708,7 @@ flowchart TD
 #### Mermaid
 ```mermaid
 flowchart TD
-    MemoParse[Parse Memo Block Number] --> CheckLen{data.len() == 4?}
+    MemoParse[Parse Memo Block Number] --> CheckLen{"data.len() == 4?"}
     CheckLen -->|Yes| Packed[Packed 4-byte LE integer]
     CheckLen -->|No| Numeric[Numeric ASCII style]
     Packed --> LEParse[i32::from_le_bytes]
@@ -760,10 +760,10 @@ flowchart TD
 #### Mermaid
 ```mermaid
 flowchart TD
-    Error[Error Conditions] --> HeaderTooSmall[header_length < 32 + dbc_skip + 1]
+    Error[Error Conditions] --> HeaderTooSmall["header_length < 32 + dbc_skip + 1"]
     Error --> FieldAreaMultiple[descriptor area % 32 != 0]
     Error --> InvalidTerm[terminator != 0x0D]
-    Error --> FieldLengths[1 + sum field lengths > record_length]
+    Error --> FieldLengths["1 + sum field lengths > record_length"]
     Error --> UnexpectedPos[stream position != header_length]
     Error --> ReadEOF[Unexpected EOF]
     Error --> IOErr[IO errors]
