@@ -3,6 +3,10 @@
 ## Project Overview
 FoxPro DBF → SQLite converter in Rust (repo root here; upstream: https://github.com/rom38/dbf2sqlite). Sibling dev files live one level up: `../tst-vfp.py` (Python prototype using `dbfread`), `../pgdbf/` (C reference, git history removed), `../card.dbf` + `../card.cdx` (real test data: 105 fields, 16186 header records, ~14716 active), `../parse_dbf.md` (DBF/FPT binary format reference — read before touching parsers).
 
+## Skills
+- Before writing, reviewing, or refactoring Rust code (`.rs`, `Cargo.toml`), load the `rust-skills` skill via the `skill` tool — installed in project config at `../.kilo/skills/rust-skills/SKILL.md` (268 rules: ownership, errors, API design, memory, perf, tests; apply matching rule ids).
+- For Kilo configuration/path questions (config files, skills, agents, commands), use the built-in `kilo-config` skill.
+
 ## Layout
 - `src/lib.rs` - public API: `Args`/`run()` CLI logic, `unique_table_name`, `column_uniqueness`/`format_column_stats`, re-exports
 - `src/main.rs` - thin entry point: `run(Args::parse())`
