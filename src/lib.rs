@@ -81,6 +81,10 @@ pub struct Args {
     #[arg(long, value_name = "COLUMN", num_args = 1..)]
     pub col_excl: Vec<String>,
 
+    /// Convert the given text column(s) from dd.MM.yyyy to DATE (yyyy-MM-dd)
+    #[arg(long, value_name = "COLUMN", num_args = 1..)]
+    pub ru_chardate: Vec<String>,
+
     /// Print uniqueness stats for text columns and exit
     #[arg(long)]
     pub norm_check: bool,
@@ -162,6 +166,7 @@ pub fn run(args: Args) -> Result<()> {
         change_type_col_sql,
         text2int,
         col_excl,
+        ru_chardate,
         norm_check,
         list_fields,
         limit,
@@ -253,8 +258,23 @@ pub fn run(args: Args) -> Result<()> {
                 sqlite_writer::sanitize_column_name(&reader.fields[idx].name, idx)
             );
         }
+
+        let date_columns = resolve_chardate_columns(&table_name, &reader.fields, &ru_chardate)?;
+        for &idx in &date_columns {
+            let name = sqlite_writer::sanitize_column_name(&reader.fields[idx].name, idx);
+            if excluded_columns.contains(&idx) {
+                bail!("column {name} is listed in both --col-excl and --ru-chardate");
+            }
+            if int_columns.contains(&idx) {
+                bail!("column {name} is listed in both --text2int and --ru-chardate");
+            }
+        }
+
         if !int_columns.is_empty() {
             validate_text2int(dbf_file, &reader, encoding, &int_columns)?;
+        }
+        if !date_columns.is_empty() {
+            validate_chardate(dbf_file, &reader, encoding, &date_columns)?;
         }
 
         let memo_reader = match memo.get(file_idx).filter(|m| !m.is_empty()) {
@@ -265,13 +285,17 @@ pub fn run(args: Args) -> Result<()> {
             None => auto_detect_memo(dbf_file, reader.header.version, encoding),
         };
 
-        let mut writer = SqliteWriter::new_with_options(
+        let column_options = sqlite_writer::ColumnOptions {
+            int_columns,
+            date_columns,
+            excluded_columns,
+        };
+        let mut writer = SqliteWriter::new_with_column_options(
             &output_path,
             &table_name,
             &reader.fields,
             batch_size,
-            &int_columns,
-            &excluded_columns,
+            &column_options,
         )
         .with_context(|| format!("failed to create table {table_name}"))?;
         if drop_table {
@@ -494,6 +518,60 @@ fn validate_text2int(
                 if !trimmed.is_empty() && trimmed.parse::<i64>().is_err() {
                     bail!(
                         "column {}: value {:?} in record {} is not a 64-bit signed integer",
+                        names[slot],
+                        value,
+                        row + 1
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `--ru-chardate` column names and checks that they refer to text
+/// (`C`/`V`) fields.
+fn resolve_chardate_columns(
+    table: &str,
+    fields: &[DbfField],
+    requested: &[String],
+) -> Result<Vec<usize>> {
+    let indices = sqlite_writer::resolve_column_indices(table, fields, requested)?;
+    for (i, field) in fields.iter().enumerate() {
+        if indices.contains(&i)
+            && !matches!(field.field_type, DbfType::Character | DbfType::VarChar)
+        {
+            bail!(
+                "column {} is not a text column ({:?}); --ru-chardate accepts Character/VarChar fields",
+                sqlite_writer::sanitize_column_name(&field.name, i),
+                field.field_type
+            );
+        }
+    }
+    Ok(indices)
+}
+
+/// Validates that every non-empty value in `date_columns` is a valid
+/// `dd.MM.yyyy` date.
+fn validate_chardate(
+    dbf_file: &str,
+    reader: &DbfReader,
+    encoding: &'static Encoding,
+    date_columns: &[usize],
+) -> Result<()> {
+    let names: Vec<String> = date_columns
+        .iter()
+        .map(|&i| sqlite_writer::sanitize_column_name(&reader.fields[i].name, i))
+        .collect();
+
+    for (row, record) in reader.records(dbf_file, Some(encoding))?.enumerate() {
+        let record = record?;
+        for (slot, &col) in date_columns.iter().enumerate() {
+            if let Some(value) = record.get(col).and_then(|v| v.as_deref()) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() && sqlite_writer::ru_date_to_iso(trimmed).is_none() {
+                    bail!(
+                        "column {}: value {:?} in record {} is not a valid dd.MM.yyyy date",
                         names[slot],
                         value,
                         row + 1

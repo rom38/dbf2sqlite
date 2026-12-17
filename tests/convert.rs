@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{cleanup, dupes_dbf, foxpro_dbf, foxpro_fpt, plain_dbf, temp_path, text2int_dbf};
+use common::{
+    cleanup, dupes_dbf, foxpro_dbf, foxpro_fpt, plain_dbf, ru_date_dbf, temp_path, text2int_dbf,
+};
 use dbf2sqlite::dbf::DbfType;
 use dbf2sqlite::{
     Args, CliEncoding, ColumnStat, DbfReader, MemoReader, SqliteWriter, column_uniqueness,
@@ -149,6 +151,7 @@ fn run_with_drop_table_keeps_single_copy() {
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -184,6 +187,7 @@ fn run_change_type_col_sql_prints_sql_and_skips_import() {
         change_type_col_sql: vec!["age".to_string()],
         text2int: Vec::new(),
         col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -256,6 +260,7 @@ fn run_norm_check_skips_import() {
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
         norm_check: true,
         list_fields: false,
         limit: 0,
@@ -297,6 +302,7 @@ fn run_executes_post_sql_files() {
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -377,6 +383,7 @@ fn run_text2int_converts_columns_to_integer() {
         change_type_col_sql: Vec::new(),
         text2int: vec!["num".to_string()],
         col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -444,6 +451,7 @@ fn run_text2int_rejects_invalid_values_before_creating_db() {
         change_type_col_sql: Vec::new(),
         text2int: vec!["num".to_string()],
         col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -483,6 +491,7 @@ fn run_text2int_rejects_non_text_column() {
         change_type_col_sql: Vec::new(),
         text2int: vec!["age".to_string()],
         col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -519,6 +528,7 @@ fn run_col_excl_omits_columns_from_table() {
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: vec!["age".to_string(), "active".to_string()],
+        ru_chardate: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -591,6 +601,7 @@ fn run_col_excl_validation_errors() {
             change_type_col_sql: Vec::new(),
             text2int,
             col_excl,
+            ru_chardate: Vec::new(),
             norm_check: false,
             list_fields: false,
             limit: 0,
@@ -604,4 +615,158 @@ fn run_col_excl_validation_errors() {
     }
 
     cleanup(&[dbf_path]);
+}
+
+#[test]
+fn run_ru_chardate_converts_dates() {
+    let dbf_path = temp_path("rudate.dbf");
+    std::fs::write(&dbf_path, ru_date_dbf(false)).unwrap();
+    let db_path = temp_path("rudate.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["dates".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        change_type_col_sql: Vec::new(),
+        text2int: Vec::new(),
+        col_excl: Vec::new(),
+        ru_chardate: vec!["d".to_string()],
+        norm_check: false,
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    let decl: String = conn
+        .query_row(
+            "SELECT type FROM pragma_table_info('dates') WHERE name = 'd'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(decl, "DATE");
+
+    let d1: String = conn
+        .query_row("SELECT d FROM dates WHERE rowid = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(d1, "2024-01-15");
+    let d2: String = conn
+        .query_row("SELECT d FROM dates WHERE rowid = 2", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(d2, "2024-02-29");
+    let ty3: String = conn
+        .query_row("SELECT typeof(d) FROM dates WHERE rowid = 3", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ty3, "null");
+
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_ru_chardate_validation_errors() {
+    let valid_dbf = temp_path("rudate_valid.dbf");
+    std::fs::write(&valid_dbf, ru_date_dbf(false)).unwrap();
+    let bad_dbf = temp_path("rudate_bad.dbf");
+    std::fs::write(&bad_dbf, ru_date_dbf(true)).unwrap();
+    let plain = temp_path("rudate_plain.dbf");
+    std::fs::write(&plain, plain_dbf()).unwrap();
+
+    struct Case<'a> {
+        tag: &'a str,
+        dbf: &'a std::path::Path,
+        ru_chardate: Vec<String>,
+        col_excl: Vec<String>,
+        text2int: Vec<String>,
+        expected: &'a str,
+    }
+
+    let cases = [
+        Case {
+            tag: "bad",
+            dbf: bad_dbf.as_path(),
+            ru_chardate: vec!["d".to_string()],
+            col_excl: Vec::new(),
+            text2int: Vec::new(),
+            expected: "not a valid dd.MM.yyyy date",
+        },
+        Case {
+            tag: "excl",
+            dbf: valid_dbf.as_path(),
+            ru_chardate: vec!["d".to_string()],
+            col_excl: vec!["d".to_string()],
+            text2int: Vec::new(),
+            expected: "both --col-excl and --ru-chardate",
+        },
+        Case {
+            tag: "int",
+            dbf: valid_dbf.as_path(),
+            ru_chardate: vec!["d".to_string()],
+            col_excl: Vec::new(),
+            text2int: vec!["d".to_string()],
+            expected: "both --text2int and --ru-chardate",
+        },
+        Case {
+            tag: "nontext",
+            dbf: plain.as_path(),
+            ru_chardate: vec!["age".to_string()],
+            col_excl: Vec::new(),
+            text2int: Vec::new(),
+            expected: "is not a text column",
+        },
+    ];
+
+    for case in cases {
+        let Case {
+            tag,
+            dbf,
+            ru_chardate,
+            col_excl,
+            text2int,
+            expected,
+        } = case;
+        let db_path = temp_path(&format!("rudate_{tag}.sqlite"));
+        let _ = std::fs::remove_file(&db_path);
+
+        let err = run(Args {
+            dbf_files: vec![dbf.to_string_lossy().into_owned()],
+            output: Some(db_path.to_string_lossy().into_owned()),
+            table: vec!["dates".to_string()],
+            memo: Vec::new(),
+            encoding: CliEncoding::Cp1251,
+            batch_size: 100,
+            progress: false,
+            drop_table: false,
+            index: Vec::new(),
+            post_sql: Vec::new(),
+            change_type_col_sql: Vec::new(),
+            text2int,
+            col_excl,
+            ru_chardate,
+            norm_check: false,
+            list_fields: false,
+            limit: 0,
+        })
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected), "{tag}: got {msg}");
+        if tag == "bad" {
+            assert!(msg.contains("31.04.2024"), "{tag}: got {msg}");
+        }
+        assert!(!db_path.exists(), "{tag}: database must not be created");
+        cleanup(&[db_path]);
+    }
+
+    cleanup(&[valid_dbf, bad_dbf, plain]);
 }

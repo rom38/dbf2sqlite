@@ -89,6 +89,9 @@ dbf2sqlite input.dbf -o output.sqlite --text2int numibj
 
 # Skip columns when creating the table
 dbf2sqlite input.dbf -o output.sqlite --col-excl temp_id memo1
+
+# Convert dd.MM.yyyy text column to DATE
+dbf2sqlite input.dbf -o output.sqlite --ru-chardate birthdate docdate
 ```
 
 ### Post-import SQL scripts (`--post-sql`)
@@ -137,6 +140,20 @@ dbf2sqlite input.dbf -o output.sqlite --text2int num code
 - Validation runs before anything is written: if any value does not match, the command fails with the column, value and record number, and the output database is not created/modified
 - Empty cells become `NULL`; the column is declared `INTEGER`
 - Column names are matched case-insensitively; non-text columns and unknown names are rejected
+
+### Russian text dates (`--ru-chardate`)
+
+Converts text columns (`C`/`V`) that store dates as `dd.MM.yyyy` into the `DATE` column type with `yyyy-MM-dd` values:
+
+```bash
+dbf2sqlite input.dbf -o output.sqlite --ru-chardate birthdate docdate
+```
+
+- Every non-empty value must match the strict `dd.MM.yyyy` pattern (10 characters, two digits for day/month, four for year) and be a real calendar date; leading/trailing spaces are ignored
+- Validation runs before anything is written: an invalid value fails the command with the column, value and record number, and the output database is not created/modified
+- Empty cells become `NULL`; the column is declared `DATE`
+- Column names are matched case-insensitively; non-text columns and unknown names are rejected
+- A column cannot be listed in both `--ru-chardate` and `--col-excl` or `--text2int`
 
 ### Excluding columns (`--col-excl`)
 
@@ -207,6 +224,7 @@ Options:
                                   Print reference SQL that changes the given column(s) to INTEGER and exit
       --text2int <COLUMN>...      Store the given text column(s) as INTEGER (non-empty values must fit in i64)
       --col-excl <COLUMN>...      Exclude the given column(s) from the output table
+      --ru-chardate <COLUMN>...   Convert the given text column(s) from dd.MM.yyyy to DATE (yyyy-MM-dd)
       --norm-check                Print uniqueness stats for text columns and exit
       --list-fields               List fields and exit
       --limit <LIMIT>             Limit records per file (0 = all) [default: 0]

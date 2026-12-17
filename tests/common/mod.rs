@@ -154,6 +154,39 @@ pub fn text2int_dbf(bad_value: bool) -> Vec<u8> {
     v
 }
 
+/// dBASE III file with a dd.MM.yyyy date column D C(10) and NAME C(5).
+/// With `bad_value = true`, the second date is invalid (31.04.2024).
+pub fn ru_date_dbf(bad_value: bool) -> Vec<u8> {
+    let fields: [(&str, u8, u8, u8); 2] = [("D", b'C', 10, 0), ("NAME", b'C', 5, 0)];
+    let record_len: u16 = 1 + 10 + 5;
+    let header_len: u16 = 32 + 32 * fields.len() as u16 + 1;
+
+    let mut v = Vec::new();
+    v.push(0x03);
+    v.extend_from_slice(&[124, 1, 1]);
+    v.extend_from_slice(&3u32.to_le_bytes());
+    v.extend_from_slice(&header_len.to_le_bytes());
+    v.extend_from_slice(&record_len.to_le_bytes());
+    v.resize(32, 0);
+    for (name, ty, len, dec) in fields {
+        push_field(&mut v, name, ty, len, dec);
+    }
+    v.push(0x0D);
+
+    let second = if bad_value {
+        "31.04.2024"
+    } else {
+        "29.02.2024"
+    };
+    let dates = ["15.01.2024", second, ""];
+    for (date, name) in dates.iter().zip(["one", "two", "three"]) {
+        v.push(b' ');
+        push_text(&mut v, date, 10);
+        push_text(&mut v, name, 5);
+    }
+    v
+}
+
 /// FoxPro 0x31 file with 263-byte DBC block: ID C(5), NOTE M(4).
 pub fn foxpro_dbf() -> Vec<u8> {
     let header_len: u16 = 32 + 32 * 2 + 1 + 263;

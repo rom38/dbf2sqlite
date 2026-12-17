@@ -1,31 +1,64 @@
 //! SQLite writer for DBF data.
 
 use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, ToSql, params_from_iter};
 
 use crate::dbf::{DbfField, DbfType};
 
-/// A value bound to an `INSERT` statement without intermediate `String`
-/// clones. Numeric DBF fields are converted in place; everything else is
-/// borrowed from the decoded record.
-#[derive(Clone, Copy)]
+/// A value bound to an `INSERT` statement.
 enum SqlValue<'a> {
     Null,
     Text(&'a str),
+    OwnedText(String),
     Int(i64),
     Real(f64),
 }
 
 impl ToSql for SqlValue<'_> {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(match *self {
+        Ok(ToSqlOutput::Borrowed(match self {
             SqlValue::Null => ValueRef::Null,
             SqlValue::Text(s) => ValueRef::Text(s.as_bytes()),
-            SqlValue::Int(i) => ValueRef::Integer(i),
-            SqlValue::Real(f) => ValueRef::Real(f),
+            SqlValue::OwnedText(s) => ValueRef::Text(s.as_bytes()),
+            SqlValue::Int(i) => ValueRef::Integer(*i),
+            SqlValue::Real(f) => ValueRef::Real(*f),
         }))
     }
+}
+
+/// Per-column storage options for [`SqliteWriter`].
+#[derive(Debug, Clone, Default)]
+pub struct ColumnOptions {
+    /// Indices stored as `INTEGER`; values are parsed as `i64`, blanks become `NULL`.
+    pub int_columns: Vec<usize>,
+    /// Indices stored as `DATE`; values must be `dd.MM.yyyy` text and are
+    /// converted to `yyyy-MM-dd`, blanks become `NULL`.
+    pub date_columns: Vec<usize>,
+    /// Indices omitted from the table schema and from inserts.
+    pub excluded_columns: Vec<usize>,
+}
+
+/// Converts a `dd.MM.yyyy` date string to `yyyy-MM-dd`.
+/// Returns `None` when the value does not match the pattern or is not a real date.
+pub(crate) fn ru_date_to_iso(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[2] != b'.' || bytes[5] != b'.' {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| i == 2 || i == 5 || b.is_ascii_digit())
+    {
+        return None;
+    }
+    let day: u32 = value[0..2].parse().ok()?;
+    let month: u32 = value[3..5].parse().ok()?;
+    let year: i32 = value[6..10].parse().ok()?;
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    Some(date.format("%Y-%m-%d").to_string())
 }
 
 fn sql_value<'a>(field: &DbfField, text: &'a str) -> SqlValue<'a> {
@@ -49,8 +82,7 @@ pub struct SqliteWriter {
     table_name: String,
     fields: Vec<DbfField>,
     memo_fields: Vec<usize>,
-    int_columns: Vec<usize>,
-    excluded_columns: Vec<usize>,
+    options: ColumnOptions,
     batch_size: usize,
     current_batch: usize,
     columns_sql: String,
@@ -66,7 +98,13 @@ impl SqliteWriter {
         fields: &[DbfField],
         batch_size: usize,
     ) -> Result<Self> {
-        Self::new_with_options(db_path, table_name, fields, batch_size, &[], &[])
+        Self::new_with_column_options(
+            db_path,
+            table_name,
+            fields,
+            batch_size,
+            &ColumnOptions::default(),
+        )
     }
 
     /// Like [`SqliteWriter::new`], but declares the columns at indices in
@@ -79,20 +117,29 @@ impl SqliteWriter {
         batch_size: usize,
         int_columns: &[usize],
     ) -> Result<Self> {
-        Self::new_with_options(db_path, table_name, fields, batch_size, int_columns, &[])
+        let options = ColumnOptions {
+            int_columns: int_columns.to_vec(),
+            ..ColumnOptions::default()
+        };
+        Self::new_with_column_options(db_path, table_name, fields, batch_size, &options)
     }
 
-    /// Like [`SqliteWriter::new`], with column options:
-    /// - `int_columns`: stored as `INTEGER`, values parsed as `i64`, blanks as `NULL`
-    /// - `excluded_columns`: omitted from the table schema and from inserts
-    pub fn new_with_options(
+    /// Like [`SqliteWriter::new`], with per-column storage options.
+    pub fn new_with_column_options(
         db_path: &str,
         table_name: &str,
         fields: &[DbfField],
         batch_size: usize,
-        int_columns: &[usize],
-        excluded_columns: &[usize],
+        options: &ColumnOptions,
     ) -> Result<Self> {
+        if let Some(i) = options
+            .int_columns
+            .iter()
+            .find(|i| options.date_columns.contains(i))
+        {
+            bail!("column index {i} is marked as both INTEGER and DATE");
+        }
+
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
@@ -102,7 +149,7 @@ impl SqliteWriter {
         let active: Vec<(usize, &DbfField)> = fields
             .iter()
             .enumerate()
-            .filter(|(i, _)| !excluded_columns.contains(i))
+            .filter(|(i, _)| !options.excluded_columns.contains(i))
             .collect();
         if active.is_empty() {
             bail!(
@@ -119,8 +166,10 @@ impl SqliteWriter {
         let columns_sql = active
             .iter()
             .map(|(i, f)| {
-                let sql_type = if int_columns.contains(i) {
+                let sql_type = if options.int_columns.contains(i) {
                     "INTEGER"
+                } else if options.date_columns.contains(i) {
+                    "DATE"
                 } else {
                     f.field_type.to_sqlite_type()
                 };
@@ -149,8 +198,7 @@ impl SqliteWriter {
             table_name: table_name.to_string(),
             fields: fields.to_vec(),
             memo_fields,
-            int_columns: int_columns.to_vec(),
-            excluded_columns: excluded_columns.to_vec(),
+            options: options.clone(),
             batch_size,
             current_batch: 0,
             columns_sql,
@@ -185,10 +233,31 @@ impl SqliteWriter {
         let mut memo_cursor = 0;
 
         for (i, field) in self.fields.iter().enumerate() {
-            if self.excluded_columns.contains(&i) {
+            if self.options.excluded_columns.contains(&i) {
                 continue;
             }
-            if self.int_columns.contains(&i) {
+            if self.options.date_columns.contains(&i) {
+                let text = values
+                    .get(i)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or("")
+                    .trim();
+                let value = if text.is_empty() {
+                    SqlValue::Null
+                } else {
+                    let iso = ru_date_to_iso(text).with_context(|| {
+                        format!(
+                            "column {}: value {:?} is not a valid dd.MM.yyyy date",
+                            sanitize_column_name(&field.name, i),
+                            text
+                        )
+                    })?;
+                    SqlValue::OwnedText(iso)
+                };
+                params.push(value);
+                continue;
+            }
+            if self.options.int_columns.contains(&i) {
                 let text = values
                     .get(i)
                     .and_then(|v| v.as_deref())
@@ -731,8 +800,12 @@ mod tests {
             field("B", DbfType::Character, 5),
             field("C", DbfType::Character, 5),
         ];
+        let options = ColumnOptions {
+            excluded_columns: vec![1],
+            ..ColumnOptions::default()
+        };
         let mut writer =
-            SqliteWriter::new_with_options(":memory:", "t", &fields, 100, &[], &[1]).unwrap();
+            SqliteWriter::new_with_column_options(":memory:", "t", &fields, 100, &options).unwrap();
         writer
             .insert_record(
                 &[Some("x".into()), Some("skip".into()), Some("y".into())],
@@ -767,8 +840,12 @@ mod tests {
             field("A", DbfType::Character, 5),
             field("NOTE", DbfType::Memo, 4),
         ];
+        let options = ColumnOptions {
+            excluded_columns: vec![1],
+            ..ColumnOptions::default()
+        };
         let mut writer =
-            SqliteWriter::new_with_options(":memory:", "t", &fields, 100, &[], &[1]).unwrap();
+            SqliteWriter::new_with_column_options(":memory:", "t", &fields, 100, &options).unwrap();
         assert!(writer.memo_fields().is_empty());
         writer
             .insert_record(&[Some("x".into()), Some("9".into())], &[])
@@ -794,10 +871,84 @@ mod tests {
     #[test]
     fn all_columns_excluded_is_error() {
         let fields = vec![field("A", DbfType::Character, 5)];
-        let err = SqliteWriter::new_with_options(":memory:", "t", &fields, 100, &[], &[0])
+        let options = ColumnOptions {
+            excluded_columns: vec![0],
+            ..ColumnOptions::default()
+        };
+        let err = SqliteWriter::new_with_column_options(":memory:", "t", &fields, 100, &options)
             .err()
             .expect("expected an error");
         assert!(format!("{err:#}").contains("no columns to import"));
+    }
+
+    #[test]
+    fn ru_date_conversion_accepts_only_valid_dates() {
+        assert_eq!(ru_date_to_iso("15.01.2024").as_deref(), Some("2024-01-15"));
+        assert_eq!(ru_date_to_iso("29.02.2024").as_deref(), Some("2024-02-29"));
+        assert_eq!(ru_date_to_iso("31.12.1999").as_deref(), Some("1999-12-31"));
+        assert_eq!(ru_date_to_iso("29.02.2023"), None); // not a leap year
+        assert_eq!(ru_date_to_iso("31.04.2024"), None); // April has 30 days
+        assert_eq!(ru_date_to_iso("5.1.2024"), None); // wrong length
+        assert_eq!(ru_date_to_iso("15.01.24"), None); // wrong length
+        assert_eq!(ru_date_to_iso("15/01/2024"), None); // wrong separators
+        assert_eq!(ru_date_to_iso("2024-01-15"), None); // ISO input rejected
+        assert_eq!(ru_date_to_iso("ab.cd.efgh"), None);
+    }
+
+    #[test]
+    fn date_columns_convert_dates_and_null() {
+        let fields = vec![
+            field("D", DbfType::Character, 10),
+            field("Label", DbfType::Character, 5),
+        ];
+        let options = ColumnOptions {
+            date_columns: vec![0],
+            ..ColumnOptions::default()
+        };
+        let mut writer =
+            SqliteWriter::new_with_column_options(":memory:", "t", &fields, 100, &options).unwrap();
+
+        let decl: String = writer
+            .conn
+            .query_row(
+                "SELECT type FROM pragma_table_info('t') WHERE name = 'd'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(decl, "DATE");
+
+        writer
+            .insert_record(&[Some("15.01.2024".into()), Some("a".into())], &[])
+            .unwrap();
+        writer
+            .insert_record(&[None, Some("b".into())], &[])
+            .unwrap();
+        writer
+            .insert_record(&[Some("  ".into()), Some("c".into())], &[])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let d1: String = writer
+            .conn
+            .query_row("SELECT d FROM t WHERE rowid = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(d1, "2024-01-15");
+
+        for rowid in [2, 3] {
+            let ty: String = writer
+                .conn
+                .query_row("SELECT typeof(d) FROM t WHERE rowid = ?1", [rowid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(ty, "null");
+        }
+
+        let err = writer
+            .insert_record(&[Some("31.04.2024".into()), Some("d".into())], &[])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not a valid dd.MM.yyyy date"));
     }
 
     #[test]
