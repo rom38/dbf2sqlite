@@ -50,6 +50,7 @@ pub struct SqliteWriter {
     fields: Vec<DbfField>,
     memo_fields: Vec<usize>,
     int_columns: Vec<usize>,
+    excluded_columns: Vec<usize>,
     batch_size: usize,
     current_batch: usize,
     columns_sql: String,
@@ -65,7 +66,7 @@ impl SqliteWriter {
         fields: &[DbfField],
         batch_size: usize,
     ) -> Result<Self> {
-        Self::new_with_int_columns(db_path, table_name, fields, batch_size, &[])
+        Self::new_with_options(db_path, table_name, fields, batch_size, &[], &[])
     }
 
     /// Like [`SqliteWriter::new`], but declares the columns at indices in
@@ -78,29 +79,52 @@ impl SqliteWriter {
         batch_size: usize,
         int_columns: &[usize],
     ) -> Result<Self> {
+        Self::new_with_options(db_path, table_name, fields, batch_size, int_columns, &[])
+    }
+
+    /// Like [`SqliteWriter::new`], with column options:
+    /// - `int_columns`: stored as `INTEGER`, values parsed as `i64`, blanks as `NULL`
+    /// - `excluded_columns`: omitted from the table schema and from inserts
+    pub fn new_with_options(
+        db_path: &str,
+        table_name: &str,
+        fields: &[DbfField],
+        batch_size: usize,
+        int_columns: &[usize],
+        excluded_columns: &[usize],
+    ) -> Result<Self> {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; \
              PRAGMA cache_size = -32768; PRAGMA temp_store = MEMORY;",
         )?;
 
-        let memo_fields: Vec<usize> = fields
+        let active: Vec<(usize, &DbfField)> = fields
             .iter()
             .enumerate()
+            .filter(|(i, _)| !excluded_columns.contains(i))
+            .collect();
+        if active.is_empty() {
+            bail!(
+                "table {table_name} has no columns to import (empty schema or all columns are excluded)"
+            );
+        }
+
+        let memo_fields: Vec<usize> = active
+            .iter()
             .filter(|(_, f)| f.field_type == DbfType::Memo)
-            .map(|(i, _)| i)
+            .map(|(i, _)| *i)
             .collect();
 
-        let columns_sql = fields
+        let columns_sql = active
             .iter()
-            .enumerate()
             .map(|(i, f)| {
-                let sql_type = if int_columns.contains(&i) {
+                let sql_type = if int_columns.contains(i) {
                     "INTEGER"
                 } else {
                     f.field_type.to_sqlite_type()
                 };
-                format!("{} {}", sanitize_column_name(&f.name, i), sql_type)
+                format!("{} {}", sanitize_column_name(&f.name, *i), sql_type)
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -110,12 +134,11 @@ impl SqliteWriter {
             [],
         )?;
 
-        let col_names: Vec<String> = fields
+        let col_names: Vec<String> = active
             .iter()
-            .enumerate()
-            .map(|(i, f)| sanitize_column_name(&f.name, i))
+            .map(|(i, f)| sanitize_column_name(&f.name, *i))
             .collect();
-        let placeholders = vec!["?"; fields.len()].join(", ");
+        let placeholders = vec!["?"; active.len()].join(", ");
         let insert_sql = format!(
             "INSERT INTO {table_name} ({}) VALUES ({placeholders})",
             col_names.join(", ")
@@ -127,6 +150,7 @@ impl SqliteWriter {
             fields: fields.to_vec(),
             memo_fields,
             int_columns: int_columns.to_vec(),
+            excluded_columns: excluded_columns.to_vec(),
             batch_size,
             current_batch: 0,
             columns_sql,
@@ -161,6 +185,9 @@ impl SqliteWriter {
         let mut memo_cursor = 0;
 
         for (i, field) in self.fields.iter().enumerate() {
+            if self.excluded_columns.contains(&i) {
+                continue;
+            }
             if self.int_columns.contains(&i) {
                 let text = values
                     .get(i)
@@ -695,6 +722,82 @@ mod tests {
             .insert_record(&[Some("12x".into()), Some("d".into())], &[])
             .unwrap_err();
         assert!(format!("{err:#}").contains("is not a 64-bit signed integer"));
+    }
+
+    #[test]
+    fn excluded_columns_are_skipped_in_schema_and_values() {
+        let fields = vec![
+            field("A", DbfType::Character, 5),
+            field("B", DbfType::Character, 5),
+            field("C", DbfType::Character, 5),
+        ];
+        let mut writer =
+            SqliteWriter::new_with_options(":memory:", "t", &fields, 100, &[], &[1]).unwrap();
+        writer
+            .insert_record(
+                &[Some("x".into()), Some("skip".into()), Some("y".into())],
+                &[],
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let cols: Vec<String> = writer
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('t') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(cols, vec!["a", "c"]);
+
+        let (a, c): (String, String) = writer
+            .conn
+            .query_row("SELECT a, c FROM t WHERE rowid = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(a, "x");
+        assert_eq!(c, "y");
+    }
+
+    #[test]
+    fn excluded_memo_field_is_not_resolved() {
+        let fields = vec![
+            field("A", DbfType::Character, 5),
+            field("NOTE", DbfType::Memo, 4),
+        ];
+        let mut writer =
+            SqliteWriter::new_with_options(":memory:", "t", &fields, 100, &[], &[1]).unwrap();
+        assert!(writer.memo_fields().is_empty());
+        writer
+            .insert_record(&[Some("x".into()), Some("9".into())], &[])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let count: i64 = writer
+            .conn
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let has_note: i64 = writer
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('t') WHERE name = 'note'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_note, 0);
+    }
+
+    #[test]
+    fn all_columns_excluded_is_error() {
+        let fields = vec![field("A", DbfType::Character, 5)];
+        let err = SqliteWriter::new_with_options(":memory:", "t", &fields, 100, &[], &[0])
+            .err()
+            .expect("expected an error");
+        assert!(format!("{err:#}").contains("no columns to import"));
     }
 
     #[test]

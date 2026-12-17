@@ -148,6 +148,7 @@ fn run_with_drop_table_keeps_single_copy() {
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
+        col_excl: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -182,6 +183,7 @@ fn run_change_type_col_sql_prints_sql_and_skips_import() {
         post_sql: Vec::new(),
         change_type_col_sql: vec!["age".to_string()],
         text2int: Vec::new(),
+        col_excl: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -253,6 +255,7 @@ fn run_norm_check_skips_import() {
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
+        col_excl: Vec::new(),
         norm_check: true,
         list_fields: false,
         limit: 0,
@@ -293,6 +296,7 @@ fn run_executes_post_sql_files() {
         post_sql: vec![sql_path.to_string_lossy().into_owned()],
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
+        col_excl: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -372,6 +376,7 @@ fn run_text2int_converts_columns_to_integer() {
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: vec!["num".to_string()],
+        col_excl: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -438,6 +443,7 @@ fn run_text2int_rejects_invalid_values_before_creating_db() {
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: vec!["num".to_string()],
+        col_excl: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -476,6 +482,7 @@ fn run_text2int_rejects_non_text_column() {
         post_sql: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: vec!["age".to_string()],
+        col_excl: Vec::new(),
         norm_check: false,
         list_fields: false,
         limit: 0,
@@ -489,4 +496,112 @@ fn run_text2int_rejects_non_text_column() {
     assert!(!db_path.exists());
 
     cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_col_excl_omits_columns_from_table() {
+    let dbf_path = temp_path("colexcl.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let db_path = temp_path("colexcl.sqlite");
+    let _ = std::fs::remove_file(&db_path);
+
+    run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["people".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        change_type_col_sql: Vec::new(),
+        text2int: Vec::new(),
+        col_excl: vec!["age".to_string(), "active".to_string()],
+        norm_check: false,
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('people') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(cols, vec!["name", "born"]);
+
+    let (name, born): (String, String) = conn
+        .query_row("SELECT name, born FROM people WHERE rowid = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(name, "ALICE");
+    assert_eq!(born, "1980-01-15");
+    assert_eq!(row_count(&conn, "people"), 2);
+
+    cleanup(&[dbf_path, db_path]);
+}
+
+#[test]
+fn run_col_excl_validation_errors() {
+    let dbf_path = temp_path("colexcl_bad.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+
+    let cases: [(&str, Vec<String>, Vec<String>, &str); 3] = [
+        ("unknown", vec!["nope".to_string()], Vec::new(), "not found"),
+        (
+            "all",
+            vec![
+                "name".to_string(),
+                "age".to_string(),
+                "born".to_string(),
+                "active".to_string(),
+            ],
+            Vec::new(),
+            "all columns are excluded",
+        ),
+        (
+            "conflict",
+            vec!["name".to_string()],
+            vec!["name".to_string()],
+            "both --col-excl and --text2int",
+        ),
+    ];
+
+    for (tag, col_excl, text2int, expected) in cases {
+        let db_path = temp_path(&format!("colexcl_{tag}.sqlite"));
+        let _ = std::fs::remove_file(&db_path);
+
+        let err = run(Args {
+            dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+            output: Some(db_path.to_string_lossy().into_owned()),
+            table: vec!["people".to_string()],
+            memo: Vec::new(),
+            encoding: CliEncoding::Cp1251,
+            batch_size: 100,
+            progress: false,
+            drop_table: false,
+            index: Vec::new(),
+            post_sql: Vec::new(),
+            change_type_col_sql: Vec::new(),
+            text2int,
+            col_excl,
+            norm_check: false,
+            list_fields: false,
+            limit: 0,
+        })
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected), "{tag}: got {msg}");
+        assert!(!db_path.exists(), "{tag}: database must not be created");
+        cleanup(&[db_path]);
+    }
+
+    cleanup(&[dbf_path]);
 }

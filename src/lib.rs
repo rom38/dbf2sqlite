@@ -77,6 +77,10 @@ pub struct Args {
     #[arg(long, value_name = "COLUMN", num_args = 1..)]
     pub text2int: Vec<String>,
 
+    /// Exclude the given column(s) from the output table
+    #[arg(long, value_name = "COLUMN", num_args = 1..)]
+    pub col_excl: Vec<String>,
+
     /// Print uniqueness stats for text columns and exit
     #[arg(long)]
     pub norm_check: bool,
@@ -157,6 +161,7 @@ pub fn run(args: Args) -> Result<()> {
         post_sql,
         change_type_col_sql,
         text2int,
+        col_excl,
         norm_check,
         list_fields,
         limit,
@@ -230,7 +235,24 @@ pub fn run(args: Args) -> Result<()> {
             continue;
         }
 
+        let excluded_columns =
+            sqlite_writer::resolve_column_indices(&table_name, &reader.fields, &col_excl)?;
+        if !excluded_columns.is_empty() && excluded_columns.len() == reader.fields.len() {
+            bail!(
+                "all columns are excluded by --col-excl; nothing to import into table {table_name}"
+            );
+        }
+
         let int_columns = resolve_text2int_columns(&table_name, &reader.fields, &text2int)?;
+        if let Some(&idx) = int_columns
+            .iter()
+            .find(|idx| excluded_columns.contains(idx))
+        {
+            bail!(
+                "column {} is listed in both --col-excl and --text2int",
+                sqlite_writer::sanitize_column_name(&reader.fields[idx].name, idx)
+            );
+        }
         if !int_columns.is_empty() {
             validate_text2int(dbf_file, &reader, encoding, &int_columns)?;
         }
@@ -243,12 +265,13 @@ pub fn run(args: Args) -> Result<()> {
             None => auto_detect_memo(dbf_file, reader.header.version, encoding),
         };
 
-        let mut writer = SqliteWriter::new_with_int_columns(
+        let mut writer = SqliteWriter::new_with_options(
             &output_path,
             &table_name,
             &reader.fields,
             batch_size,
             &int_columns,
+            &excluded_columns,
         )
         .with_context(|| format!("failed to create table {table_name}"))?;
         if drop_table {

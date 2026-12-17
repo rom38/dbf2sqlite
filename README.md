@@ -86,6 +86,9 @@ dbf2sqlite input.dbf --norm-check
 
 # Store text column as INTEGER (validates all values as 64-bit integers)
 dbf2sqlite input.dbf -o output.sqlite --text2int numibj
+
+# Skip columns when creating the table
+dbf2sqlite input.dbf -o output.sqlite --col-excl temp_id memo1
 ```
 
 ### Post-import SQL scripts (`--post-sql`)
@@ -134,6 +137,20 @@ dbf2sqlite input.dbf -o output.sqlite --text2int num code
 - Validation runs before anything is written: if any value does not match, the command fails with the column, value and record number, and the output database is not created/modified
 - Empty cells become `NULL`; the column is declared `INTEGER`
 - Column names are matched case-insensitively; non-text columns and unknown names are rejected
+
+### Excluding columns (`--col-excl`)
+
+Omits the listed columns from the created SQLite table (both schema and inserted values):
+
+```bash
+dbf2sqlite input.dbf -o output.sqlite --col-excl temp_id memo1
+```
+
+- Column names are matched case-insensitively against the SQLite column name and the original DBF field name; unknown names are rejected
+- Remaining columns keep their original order; at least one column must remain (`all columns are excluded` error otherwise)
+- A column cannot be listed in both `--col-excl` and `--text2int`
+- Excluded memo fields are not resolved from the FPT file
+- Works with `--drop-table` (the recreated table keeps the reduced schema)
 
 ### Normalization check (`--norm-check`)
 
@@ -189,6 +206,7 @@ Options:
       --change-type-col-sql <COLUMN>...
                                   Print reference SQL that changes the given column(s) to INTEGER and exit
       --text2int <COLUMN>...      Store the given text column(s) as INTEGER (non-empty values must fit in i64)
+      --col-excl <COLUMN>...      Exclude the given column(s) from the output table
       --norm-check                Print uniqueness stats for text columns and exit
       --list-fields               List fields and exit
       --limit <LIMIT>             Limit records per file (0 = all) [default: 0]
