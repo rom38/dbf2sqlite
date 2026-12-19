@@ -8,13 +8,16 @@ pub mod dbf;
 pub mod memo;
 pub mod sqlite_writer;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use encoding_rs::{Encoding, IBM866, ISO_8859_5, KOI8_R, UTF_8, WINDOWS_1251, WINDOWS_1252};
 use indicatif::{ProgressBar, ProgressStyle};
+use minijinja::value::Value;
+use minijinja::{Environment, Error as MjError, ErrorKind};
 use rusqlite::Connection;
 
 pub use dbf::{DbfField, DbfHeader, DbfReader, DbfRecordIter, DbfType, DbfVersion};
@@ -68,6 +71,14 @@ pub struct Args {
     /// Execute SQL file(s) against the output database after import
     #[arg(long, value_name = "SQL_FILE")]
     pub post_sql: Vec<String>,
+
+    /// Execute SQL file(s) rendered with MiniJinja after import
+    #[arg(long, value_name = "SQL_FILE")]
+    pub post_jin_sql: Vec<String>,
+
+    /// Template variable for --post-jin-sql as KEY=VALUE (repeatable)
+    #[arg(long, value_name = "KEY=VALUE")]
+    pub post_jin_var: Vec<String>,
 
     /// Print reference SQL that changes the given column(s) to INTEGER and exit
     #[arg(long, value_name = "COLUMN", num_args = 1..)]
@@ -163,6 +174,8 @@ pub fn run(args: Args) -> Result<()> {
         drop_table,
         index,
         post_sql,
+        post_jin_sql,
+        post_jin_var,
         change_type_col_sql,
         text2int,
         col_excl,
@@ -190,6 +203,7 @@ pub fn run(args: Args) -> Result<()> {
     );
 
     let encoding = encoding.to_encoding();
+    let jinja_vars = parse_jinja_vars(&post_jin_var)?;
 
     let output_path = output.unwrap_or_else(|| {
         let stem = Path::new(&dbf_files[0])
@@ -377,12 +391,108 @@ pub fn run(args: Args) -> Result<()> {
         if !post_sql.is_empty() {
             apply_post_sql(&output_path, &post_sql)?;
         }
+        if !post_jin_sql.is_empty() {
+            apply_post_jin_sql(&output_path, &post_jin_sql, &jinja_vars)?;
+        }
         println!(
             "Total imported: {total_imported} records across {} table(s)",
             dbf_files.len()
         );
     }
     Ok(())
+}
+
+/// Parses `KEY=VALUE` pairs for `--post-jin-var`.
+fn parse_jinja_vars(items: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    for item in items {
+        let Some((key, value)) = item.split_once('=') else {
+            bail!("invalid --post-jin-var {item:?}: expected KEY=VALUE");
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            bail!("invalid --post-jin-var {item:?}: key is empty");
+        }
+        vars.insert(key.to_string(), value.to_string());
+    }
+    Ok(vars)
+}
+
+/// Executes each SQL file rendered with MiniJinja against the output
+/// database in order.
+///
+/// Templates receive `vars` (from `--post-jin-var`) and a `query(sql)`
+/// function that runs a query on the database and returns rows as objects
+/// keyed by column name.
+fn apply_post_jin_sql(
+    db_path: &str,
+    sql_files: &[String],
+    vars: &BTreeMap<String, String>,
+) -> Result<()> {
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("failed to open {db_path} for --post-jin-sql"))?;
+    let conn = Arc::new(Mutex::new(conn));
+
+    let mut env = Environment::new();
+    let query_conn = Arc::clone(&conn);
+    env.add_function("query", move |sql: String| -> Result<Value, MjError> {
+        let guard = query_conn
+            .lock()
+            .map_err(|_| MjError::new(ErrorKind::InvalidOperation, "database lock is poisoned"))?;
+        query_rows(&guard, &sql)
+    });
+
+    let vars_value: Value = vars
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
+        .collect();
+    let mut ctx: BTreeMap<&str, Value> = BTreeMap::new();
+    ctx.insert("vars", vars_value);
+
+    for path in sql_files {
+        let template = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read SQL file {path}"))?;
+        let rendered = env
+            .render_str(&template, &ctx)
+            .with_context(|| format!("failed to render SQL template {path}"))?;
+        let guard = conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock is poisoned"))?;
+        guard
+            .execute_batch(&rendered)
+            .with_context(|| format!("failed to execute SQL file {path}"))?;
+    }
+    Ok(())
+}
+
+/// Runs `sql` and returns the rows as a sequence of objects keyed by column
+/// name. SQL errors are reported as MiniJinja template errors.
+fn query_rows(conn: &Connection, sql: &str) -> Result<Value, MjError> {
+    let map_err = |e: rusqlite::Error| {
+        MjError::new(ErrorKind::InvalidOperation, format!("query failed: {e}"))
+    };
+    let mut stmt = conn.prepare(sql).map_err(map_err)?;
+    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mut rows = stmt.query([]).map_err(map_err)?;
+    let mut out: Vec<Value> = Vec::new();
+    while let Some(row) = rows.next().map_err(map_err)? {
+        let mut map: BTreeMap<String, Value> = BTreeMap::new();
+        for (idx, name) in col_names.iter().enumerate() {
+            let raw = row.get_ref(idx).map_err(map_err)?;
+            let value = match raw {
+                rusqlite::types::ValueRef::Null => Value::from(()),
+                rusqlite::types::ValueRef::Integer(i) => Value::from(i),
+                rusqlite::types::ValueRef::Real(f) => Value::from(f),
+                rusqlite::types::ValueRef::Text(t) => {
+                    Value::from(String::from_utf8_lossy(t).into_owned())
+                }
+                rusqlite::types::ValueRef::Blob(b) => Value::from(hex::encode(b)),
+            };
+            map.insert(name.clone(), value);
+        }
+        out.push(map.into_iter().collect());
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// Executes each SQL script against the output database in order.

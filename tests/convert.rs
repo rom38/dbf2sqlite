@@ -3,7 +3,8 @@
 mod common;
 
 use common::{
-    cleanup, dupes_dbf, foxpro_dbf, foxpro_fpt, plain_dbf, ru_date_dbf, temp_path, text2int_dbf,
+    cleanup, dupes_dbf, foxpro_dbf, foxpro_fpt, normalize_dbf, plain_dbf, ru_date_dbf, temp_path,
+    text2int_dbf,
 };
 use dbf2sqlite::dbf::DbfType;
 use dbf2sqlite::{
@@ -148,6 +149,8 @@ fn run_with_drop_table_keeps_single_copy() {
         drop_table: true,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: Vec::new(),
@@ -184,6 +187,8 @@ fn run_change_type_col_sql_prints_sql_and_skips_import() {
         drop_table: false,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: vec!["age".to_string()],
         text2int: Vec::new(),
         col_excl: Vec::new(),
@@ -257,6 +262,8 @@ fn run_norm_check_skips_import() {
         drop_table: false,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: Vec::new(),
@@ -299,6 +306,8 @@ fn run_executes_post_sql_files() {
         drop_table: false,
         index: Vec::new(),
         post_sql: vec![sql_path.to_string_lossy().into_owned()],
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: Vec::new(),
@@ -380,6 +389,8 @@ fn run_text2int_converts_columns_to_integer() {
         drop_table: false,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: vec!["num".to_string()],
         col_excl: Vec::new(),
@@ -448,6 +459,8 @@ fn run_text2int_rejects_invalid_values_before_creating_db() {
         drop_table: false,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: vec!["num".to_string()],
         col_excl: Vec::new(),
@@ -488,6 +501,8 @@ fn run_text2int_rejects_non_text_column() {
         drop_table: false,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: vec!["age".to_string()],
         col_excl: Vec::new(),
@@ -525,6 +540,8 @@ fn run_col_excl_omits_columns_from_table() {
         drop_table: false,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: vec!["age".to_string(), "active".to_string()],
@@ -598,6 +615,8 @@ fn run_col_excl_validation_errors() {
             drop_table: false,
             index: Vec::new(),
             post_sql: Vec::new(),
+            post_jin_sql: Vec::new(),
+            post_jin_var: Vec::new(),
             change_type_col_sql: Vec::new(),
             text2int,
             col_excl,
@@ -635,6 +654,8 @@ fn run_ru_chardate_converts_dates() {
         drop_table: false,
         index: Vec::new(),
         post_sql: Vec::new(),
+        post_jin_sql: Vec::new(),
+        post_jin_var: Vec::new(),
         change_type_col_sql: Vec::new(),
         text2int: Vec::new(),
         col_excl: Vec::new(),
@@ -749,6 +770,8 @@ fn run_ru_chardate_validation_errors() {
             drop_table: false,
             index: Vec::new(),
             post_sql: Vec::new(),
+            post_jin_sql: Vec::new(),
+            post_jin_var: Vec::new(),
             change_type_col_sql: Vec::new(),
             text2int,
             col_excl,
@@ -769,4 +792,248 @@ fn run_ru_chardate_validation_errors() {
     }
 
     cleanup(&[valid_dbf, bad_dbf, plain]);
+}
+
+const JINJA_NORMALIZE_SQL: &str = r#"{% set table = vars.table | default("ibjdata") %}
+{% set fields = ["educat", "sent", "src"] %}
+{% set dict_prefix = vars.dict_prefix | default("dict_") %}
+{% set table_cols = query("PRAGMA table_info('" ~ table ~ "')") %}
+
+PRAGMA foreign_keys = OFF;
+BEGIN TRANSACTION;
+
+-- 1. Создаём и заполняем справочники (разделяем по первому пробелу)
+{% for field in fields %}
+CREATE TABLE IF NOT EXISTS "{{ dict_prefix }}{{ field }}" (
+    code TEXT PRIMARY KEY,
+    name TEXT
+);
+
+INSERT OR IGNORE INTO "{{ dict_prefix }}{{ field }}" (code, name)
+SELECT
+    CASE
+        WHEN INSTR(v, ' ') > 0 THEN SUBSTR(v, 1, INSTR(v, ' ') - 1)
+        ELSE v
+    END AS code,
+    MAX(
+        CASE
+            WHEN INSTR(v, ' ') > 0 THEN LTRIM(SUBSTR(v, INSTR(v, ' ') + 1))
+            ELSE NULL
+        END
+    ) AS name
+FROM (
+    SELECT TRIM("{{ field }}") AS v
+    FROM "{{ table }}"
+    WHERE "{{ field }}" IS NOT NULL
+      AND TRIM("{{ field }}") != ''
+)
+GROUP BY code;
+{% endfor %}
+
+-- 2. Создаём новую таблицу с сохранением порядка колонок
+CREATE TABLE "{{ table }}__new" (
+{% for col in table_cols %}
+    {% if col.name in fields %}
+    "{{ col.name }}" TEXT REFERENCES "{{ dict_prefix }}{{ col.name }}"(code){% if not loop.last %},{% endif %}
+    {% else %}
+    "{{ col.name }}" {{ col.type }}{% if col.pk %} PRIMARY KEY{% endif %}{% if not loop.last %},{% endif %}
+    {% endif %}
+{% endfor %}
+);
+
+-- 3. Копируем данные, оставляя в нормализуемых полях только ключ
+INSERT INTO "{{ table }}__new"
+SELECT
+{% for col in table_cols %}
+    {% if col.name in fields %}
+    CASE
+        WHEN "{{ col.name }}" IS NULL OR TRIM("{{ col.name }}") = '' THEN NULL
+        WHEN INSTR(TRIM("{{ col.name }}"), ' ') > 0
+            THEN SUBSTR(TRIM("{{ col.name }}"), 1, INSTR(TRIM("{{ col.name }}"), ' ') - 1)
+        ELSE TRIM("{{ col.name }}")
+    END{% if not loop.last %},{% endif %}
+    {% else %}
+    "{{ col.name }}"{% if not loop.last %},{% endif %}
+    {% endif %}
+{% endfor %}
+FROM "{{ table }}";
+
+-- 4. Подменяем таблицу и создаём индексы
+DROP TABLE "{{ table }}";
+ALTER TABLE "{{ table }}__new" RENAME TO "{{ table }}";
+
+{% for field in fields %}
+CREATE INDEX IF NOT EXISTS "idx_{{ table }}_{{ field }}"
+ON "{{ table }}" ("{{ field }}");
+{% endfor %}
+
+COMMIT;
+PRAGMA foreign_keys = ON; 
+"#;
+
+#[test]
+fn run_post_jin_sql_normalizes_dictionary() {
+    let dbf_path = temp_path("norm.dbf");
+    std::fs::write(&dbf_path, normalize_dbf()).unwrap();
+    let db_path = temp_path("norm.sqlite");
+    let sql_path = temp_path("normalize.sql.j2");
+    std::fs::write(&sql_path, JINJA_NORMALIZE_SQL).unwrap();
+    let _ = std::fs::remove_file(&db_path);
+
+    run(Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db_path.to_string_lossy().into_owned()),
+        table: vec!["people".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        post_jin_sql: vec![sql_path.to_string_lossy().into_owned()],
+        post_jin_var: vec!["table=people".to_string()],
+        change_type_col_sql: Vec::new(),
+        text2int: Vec::new(),
+        col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
+        norm_check: false,
+        list_fields: false,
+        limit: 0,
+    })
+    .unwrap();
+
+    let conn = Connection::open(&db_path).unwrap();
+
+    let educat: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT code, name FROM dict_educat ORDER BY code")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        educat,
+        vec![
+            ("1".to_string(), Some("High".to_string())),
+            ("2".to_string(), Some("Middle".to_string())),
+        ]
+    );
+    let sent_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM dict_sent", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sent_count, 1);
+    let src_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM dict_src", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(src_count, 2);
+
+    let rows: Vec<(String, Option<String>, String, String)> = conn
+        .prepare("SELECT id, educat, sent, src FROM people ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("1".into(), Some("1".into()), "2".into(), "3".into()),
+            ("2".into(), Some("2".into()), "2".into(), "1".into()),
+            ("3".into(), None, "2".into(), "1".into()),
+        ]
+    );
+
+    let cols: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('people') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(cols, vec!["id", "educat", "sent", "src"]);
+
+    let idx_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN \
+             ('idx_people_educat','idx_people_sent','idx_people_src')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 3);
+
+    cleanup(&[dbf_path, db_path, sql_path]);
+}
+
+#[test]
+fn run_post_jin_sql_errors() {
+    let dbf_path = temp_path("jinerr.dbf");
+    std::fs::write(&dbf_path, plain_dbf()).unwrap();
+    let bad_template = temp_path("bad.sql.j2");
+    std::fs::write(&bad_template, "{% for %}\nSELECT 1;\n{% endfor %}").unwrap();
+    let bad_sql = temp_path("badsql.sql.j2");
+    std::fs::write(&bad_sql, "SELECT * FROM missing_table;").unwrap();
+
+    let args_for = |db: &std::path::Path, jin_sql: Vec<String>, jin_var: Vec<String>| Args {
+        dbf_files: vec![dbf_path.to_string_lossy().into_owned()],
+        output: Some(db.to_string_lossy().into_owned()),
+        table: vec!["people".to_string()],
+        memo: Vec::new(),
+        encoding: CliEncoding::Cp1251,
+        batch_size: 100,
+        progress: false,
+        drop_table: false,
+        index: Vec::new(),
+        post_sql: Vec::new(),
+        post_jin_sql: jin_sql,
+        post_jin_var: jin_var,
+        change_type_col_sql: Vec::new(),
+        text2int: Vec::new(),
+        col_excl: Vec::new(),
+        ru_chardate: Vec::new(),
+        norm_check: false,
+        list_fields: false,
+        limit: 0,
+    };
+
+    // invalid variable format fails before importing
+    let db1 = temp_path("jinerr1.sqlite");
+    let _ = std::fs::remove_file(&db1);
+    let err = run(args_for(&db1, Vec::new(), vec!["oops".to_string()])).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("expected KEY=VALUE"),
+        "got: {err:#}"
+    );
+    assert!(!db1.exists());
+
+    // template syntax error
+    let db2 = temp_path("jinerr2.sqlite");
+    let _ = std::fs::remove_file(&db2);
+    let err = run(args_for(
+        &db2,
+        vec![bad_template.to_string_lossy().into_owned()],
+        Vec::new(),
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("failed to render SQL template"),
+        "got: {err:#}"
+    );
+
+    // SQL error in rendered script
+    let db3 = temp_path("jinerr3.sqlite");
+    let _ = std::fs::remove_file(&db3);
+    let err = run(args_for(
+        &db3,
+        vec![bad_sql.to_string_lossy().into_owned()],
+        Vec::new(),
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("failed to execute SQL file"),
+        "got: {err:#}"
+    );
+
+    cleanup(&[dbf_path, bad_template, bad_sql, db1, db2, db3]);
 }

@@ -81,6 +81,9 @@ dbf2sqlite input.dbf -o output.sqlite --index id --index name
 # Выполнить SQL-скрипт после импорта
 dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
 
+# Выполнить SQL-скрипт с шаблонизатором MiniJinja после импорта
+dbf2sqlite input.dbf -o output.sqlite --post-jin-sql normalize.sql.j2 --post-jin-var table=input
+
 # Напечатать референсный SQL для преобразования колонки в INTEGER (без импорта)
 dbf2sqlite input.dbf --change-type-col-sql numibj
 
@@ -118,6 +121,22 @@ dbf2sqlite customers.dbf -o db.sqlite --post-sql 01_cleanup.sql --post-sql 02_re
 - Несколько файлов `--post-sql` выполняются в указанном порядке
 - Транзакции (`BEGIN; ...; COMMIT;`) и триггеры с `;` внутри `BEGIN ... END` работают
 - Поддерживаются только SQL-команды — dot-команды `sqlite3` (`.mode`, `.dump`, `.read`) не поддерживаются
+
+### SQL-скрипты с шаблонами (`--post-jin-sql`)
+
+Как `--post-sql`, но каждый файл сначала рендерится [MiniJinja](https://github.com/mitsuhiko/minijinja) (шаблоны, совместимые с Jinja2), а затем выполняется на выходной базе после импорта и после файлов `--post-sql`.
+
+```bash
+dbf2sqlite input.dbf -o output.sqlite --post-jin-sql normalize.sql.j2 --post-jin-var table=input
+```
+
+Контекст шаблона:
+- `vars` — объект с переменными из повторяемых `--post-jin-var KEY=VALUE` (все значения — строки; отсутствующие ключи не определены, используйте `| default("...")`)
+- `query(sql)` — выполняет запрос к выходной базе и возвращает строки как объекты с ключами по именам колонок, например `{% set cols = query("PRAGMA table_info('" ~ vars.table ~ "')") %}` даёт `col.name`, `col.type`, `col.pk`, `col.notnull`, `col.dflt_value`, `col.cid`
+- Работают стандартные возможности MiniJinja: `{% set %}`, `{% for %}` + `loop.last`, `{% if %}`/`{% else %}`/`{% endif %}`, `in`, конкатенация `~`, фильтры вроде `| default("...")`
+- Несколько файлов `--post-jin-sql` выполняются по порядку; некорректный `--post-jin-var` завершает команду до импорта, ошибка рендеринга или SQL — с указанием файла
+
+Полный рабочий пример (нормализация в справочники с `PRAGMA table_info`, пересборкой таблицы, внешними ключами и индексами) — в `tests/convert.rs`, константа `JINJA_NORMALIZE_SQL`.
 
 ### Генератор SQL для смены типа колонок (`--change-type-col-sql`)
 
@@ -223,6 +242,8 @@ dbf2sqlite card.dbf --text2int num --text2int code
       --drop-table                Удалить таблицу перед созданием
       --index <COLUMNS>...        Создать индексы по указанным колонкам (для всех таблиц)
       --post-sql <SQL_FILE>       Выполнить SQL-файл(ы) после импорта
+      --post-jin-sql <SQL_FILE>   Выполнить SQL-файл(ы) с рендерингом MiniJinja после импорта
+      --post-jin-var <KEY=VALUE>  Переменная шаблона для --post-jin-sql (можно повторять)
       --change-type-col-sql <COLUMN>...
                                   Напечатать референсный SQL для смены типа колонок на INTEGER и выйти
       --text2int <COLUMN>...      Сохранить указанные текстовые колонки как INTEGER (непустые значения — в пределах i64)

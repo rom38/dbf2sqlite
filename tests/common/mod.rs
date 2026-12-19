@@ -187,6 +187,45 @@ pub fn ru_date_dbf(bad_value: bool) -> Vec<u8> {
     v
 }
 
+/// dBASE III file for the MiniJinja normalization example:
+/// ID C(3), EDUCAT C(20), SENT C(20), SRC C(20).
+pub fn normalize_dbf() -> Vec<u8> {
+    let fields: [(&str, u8, u8, u8); 4] = [
+        ("ID", b'C', 3, 0),
+        ("EDUCAT", b'C', 20, 0),
+        ("SENT", b'C', 20, 0),
+        ("SRC", b'C', 20, 0),
+    ];
+    let record_len: u16 = 1 + 3 + 20 + 20 + 20;
+    let header_len: u16 = 32 + 32 * fields.len() as u16 + 1;
+
+    let mut v = Vec::new();
+    v.push(0x03);
+    v.extend_from_slice(&[124, 1, 1]);
+    v.extend_from_slice(&3u32.to_le_bytes());
+    v.extend_from_slice(&header_len.to_le_bytes());
+    v.extend_from_slice(&record_len.to_le_bytes());
+    v.resize(32, 0);
+    for (name, ty, len, dec) in fields {
+        push_field(&mut v, name, ty, len, dec);
+    }
+    v.push(0x0D);
+
+    let rows = [
+        ("1", "1 High", "2 Moscow", "3 Internet"),
+        ("2", "2 Middle", "2 Moscow", "1 Paper"),
+        ("3", "", "2 Moscow", "1 Paper"),
+    ];
+    for (id, educat, sent, src) in rows {
+        v.push(b' ');
+        push_text(&mut v, id, 3);
+        push_text(&mut v, educat, 20);
+        push_text(&mut v, sent, 20);
+        push_text(&mut v, src, 20);
+    }
+    v
+}
+
 /// FoxPro 0x31 file with 263-byte DBC block: ID C(5), NOTE M(4).
 pub fn foxpro_dbf() -> Vec<u8> {
     let header_len: u16 = 32 + 32 * 2 + 1 + 263;

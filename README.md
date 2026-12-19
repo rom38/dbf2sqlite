@@ -78,6 +78,9 @@ dbf2sqlite input.dbf -o output.sqlite --index id --index name
 # Run an SQL script against the output database after import
 dbf2sqlite input.dbf -o output.sqlite --post-sql post.sql
 
+# Run a MiniJinja-templated SQL script after import
+dbf2sqlite input.dbf -o output.sqlite --post-jin-sql normalize.sql.j2 --post-jin-var table=input
+
 # Print reference SQL that converts a column to INTEGER (no import)
 dbf2sqlite input.dbf --change-type-col-sql numibj
 
@@ -115,6 +118,22 @@ Notes:
 - Multiple `--post-sql` files are executed in the order given
 - Transactions (`BEGIN; ...; COMMIT;`) and triggers with `;` inside `BEGIN ... END` work
 - Only SQL statements are supported — `sqlite3` dot-commands (`.mode`, `.dump`, `.read`) are not
+
+### Templated SQL scripts (`--post-jin-sql`)
+
+Like `--post-sql`, but each file is first rendered with [MiniJinja](https://github.com/mitsuhiko/minijinja) (Jinja2-compatible templates) and then executed against the output database after the import and after any `--post-sql` files.
+
+```bash
+dbf2sqlite input.dbf -o output.sqlite --post-jin-sql normalize.sql.j2 --post-jin-var table=input
+```
+
+Template context:
+- `vars` — object with variables passed as repeated `--post-jin-var KEY=VALUE` (all values are strings; missing keys are undefined, use `| default("...")`)
+- `query(sql)` — runs a query on the output database and returns rows as objects keyed by column name, e.g. `{% set cols = query("PRAGMA table_info('" ~ vars.table ~ "')") %}` gives `col.name`, `col.type`, `col.pk`, `col.notnull`, `col.dflt_value`, `col.cid`
+- Standard MiniJinja features work: `{% set %}`, `{% for %}` + `loop.last`, `{% if %}`/`{% else %}`/`{% endif %}`, `in`, `~` concatenation, filters such as `| default("...")`
+- Multiple `--post-jin-sql` files execute in order; an invalid `--post-jin-var` fails before the import, a render or SQL error fails with the file name
+
+A complete working example (dictionary normalization with `PRAGMA table_info`, table rebuild, foreign keys and indexes) lives in `tests/convert.rs` as `JINJA_NORMALIZE_SQL`.
 
 ### Type-change SQL generator (`--change-type-col-sql`)
 
@@ -220,6 +239,8 @@ Options:
       --drop-table                Drop tables if exist before creating
       --index <COLUMNS>...        Create indexes on specified columns (all tables)
       --post-sql <SQL_FILE>       Execute SQL file(s) against the output database after import
+      --post-jin-sql <SQL_FILE>   Execute SQL file(s) rendered with MiniJinja after import
+      --post-jin-var <KEY=VALUE>  Template variable for --post-jin-sql (repeatable)
       --change-type-col-sql <COLUMN>...
                                   Print reference SQL that changes the given column(s) to INTEGER and exit
       --text2int <COLUMN>...      Store the given text column(s) as INTEGER (non-empty values must fit in i64)

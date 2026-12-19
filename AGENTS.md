@@ -33,7 +33,7 @@ cargo build --release --target x86_64-pc-windows-gnu  # Windows .exe (needs ming
 ```
 
 ## CLI options
-`-o` output · `-t` table(s) · `-m` memo file(s) · `-e` encoding (default `cp1251`) · `--batch-size` · `-p/--progress` · `--drop-table` · `--index` · `--post-sql <FILE>` (repeatable, runs after import; multiple `;`-separated statements per file) · `--change-type-col-sql <COL>...` (prints type-change rebuild SQL, no import) · `--text2int <COL>...` (stores text columns as INTEGER after pre-validating i64, empty→NULL) · `--col-excl <COL>...` (drops columns from output schema/inserts; conflicts with `--text2int` on same column) · `--ru-chardate <COL>...` (validates dd.MM.yyyy text columns, stores yyyy-MM-dd as DATE, empty→NULL; conflicts with `--col-excl`/`--text2int`) · `--norm-check` (prints text-column uniqueness stats with score, sorted by score desc, no import) · `--list-fields` · `--limit`
+`-o` output · `-t` table(s) · `-m` memo file(s) · `-e` encoding (default `cp1251`) · `--batch-size` · `-p/--progress` · `--drop-table` · `--index` · `--post-sql <FILE>` (repeatable, runs after import; multiple `;`-separated statements per file) · `--post-jin-sql <FILE>` (repeatable, MiniJinja-rendered SQL; context: `vars` from `--post-jin-var KEY=VALUE` + `query(sql)` returning rows keyed by column name; runs after `--post-sql`) · `--post-jin-var <KEY=VALUE>` (repeatable) · `--change-type-col-sql <COL>...` (prints type-change rebuild SQL, no import) · `--text2int <COL>...` (stores text columns as INTEGER after pre-validating i64, empty→NULL) · `--col-excl <COL>...` (drops columns from output schema/inserts; conflicts with `--text2int` on same column) · `--ru-chardate <COL>...` (validates dd.MM.yyyy text columns, stores yyyy-MM-dd as DATE, empty→NULL; conflicts with `--col-excl`/`--text2int`) · `--norm-check` (prints text-column uniqueness stats with score, sorted by score desc, no import) · `--list-fields` · `--limit`
 Column-list options take space-separated names (`--text2int num code`) or repeat the flag; commas are not separators; DBF files go before greedy column options.
 
 ## Format quirks (hard-won, don't regress)
@@ -50,7 +50,7 @@ Column-list options take space-separated names (`--text2int num code`) or repeat
 
 ## Testing
 ```bash
-cargo test                       # 48 fast hermetic tests: unit + synthetic DBF/FPT integration
+cargo test                       # 50 fast hermetic tests: unit + synthetic DBF/FPT integration
 cargo test -- --ignored          # real ../card.dbf: 14716 rows, Cyrillic "Анисимова", 2014-03-13
 cargo clippy --all-targets       # must stay warning-free
 ```
